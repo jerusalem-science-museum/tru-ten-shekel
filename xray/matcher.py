@@ -143,6 +143,14 @@ class Matcher:
             print(f"[matcher] WARNING: no crop recorded for profile '{cfg.get('profile')}', matching the "
                   f"whole frame. Capture the reference (key 3 in --capture-template) to record it.")
 
+        missing = [Path(assets[k]).name for k in ("front", "back") if not Path(assets[k]).exists()]
+        if missing:
+            raise SystemExit(
+                f"No {' / '.join(missing)} in {Path(assets['front']).parent} (profile "
+                f"'{cfg.get('profile')}'): each camera needs its own templates. Capture them with\n"
+                f"  python main.py --capture-template   (3 = reference first: it records the crop, "
+                f"then 1 = front, 2 = back)\n  python main.py --align")
+
         self.has_reference = Path(assets["reference"]).exists()
         # The straightened reference made by --align, in the same frame as xray_aligned.
         self.aligned = self.has_reference and Path(assets["reference_aligned"]).exists()
