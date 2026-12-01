@@ -26,7 +26,8 @@ matching:
   # Back side (flipped coin): only decides "flip it" vs. "couldn't see the coin", so it can
   # be lower. Tune on the rig with --diagnose on a back-up capture. null = min_inliers.
   min_inliers_back: 8
-  # Allowed template->frame scale. Once the rig is fixed, tighten this around
+  # Allowed coin size relative to the reference as captured (1 = same size, independent of
+  # assets.template_max_dim). Once the rig is fixed, tighten this around
   # the value printed in debug (e.g. [0.9*x, 1.1*x]) to kill false positives.
   scale_range: [0.8, 1.2]  # rig measured 0.977 (debug/capture_20261109_130132.png)
 

@@ -35,6 +35,10 @@ class Template:
     mask: np.ndarray         # uint8, 255 inside the coin
     keypoints: list
     descriptors: np.ndarray | None
+    # Loaded size / size as captured (<= 1: templates are shrunk to assets.template_max_dim).
+    # Multiplying a match's scale by this makes it relative to the camera's own pixels, so the
+    # same coin in the same spot measures 1 whatever template_max_dim is.
+    px_scale: float = 1.0
 
 
 @dataclass
@@ -55,6 +59,7 @@ class SideScore:
     inliers: int = 0
     M: np.ndarray | None = None              # 2x3, template -> full-res frame
     inlier_pts: np.ndarray | None = None     # Nx2, full-res frame coords
+    scale: float | None = None               # coin size vs. the template as captured (1 = same)
 
 
 @dataclass
@@ -95,8 +100,8 @@ class MatchResult:
 
     @property
     def scale(self) -> float | None:
-        M = self.M
-        return None if M is None else math.hypot(M[0, 0], M[1, 0])
+        """Coin size relative to the template as captured (1 = same size), see Template.px_scale."""
+        return self.scores[self.side].scale if self.side else None
 
     def summary(self) -> str:
         parts = [f"{n}: {s.inliers} inliers / {s.good_matches} good" for n, s in self.scores.items()]
@@ -166,7 +171,10 @@ class Matcher:
             ref_path = assets["front"]
 
         self.templates: dict[str, Template] = {
-            "front": self.make_template("front", ref_path),
+            # reference_aligned.png has the size reference.png had when loaded, so its size
+            # as captured is reference.png's.
+            "front": self.make_template("front", ref_path,
+                                        captured=assets["reference"] if self.aligned else None),
             # As captured, only detects a flip. Core only (matching.back_core_only): the ring
             # lettering differs between mint years, so it would not match the visitor's coin.
             "back": self.make_template("back", assets["back"],
@@ -239,14 +247,19 @@ class Matcher:
         alpha = np.clip((frac - r) / feather + 0.5, 0, 1)        # 1 inside, ramps to 0 across the edge
         return np.minimum(coin_mask, (alpha * 255).astype(np.uint8))
 
-    def make_template(self, name: str, path: str, core_only: bool = False) -> Template:
+    def make_template(self, name: str, path: str, core_only: bool = False,
+                      captured: str | None = None) -> Template:
+        """captured: the file with the template's size as captured, if not `path` itself."""
         img, mask = load_image(path, self.max_dim)
         if core_only:
             mask = self.core_mask(mask)
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         kp, des = self.sift.detectAndCompute(gray, mask)
-        print(f"[matcher] {name}: {len(kp)} keypoints from {path}")
-        return Template(name, img, mask, kp, des)
+        orig = cv2.imread(captured or path, cv2.IMREAD_UNCHANGED)
+        px_scale = max(img.shape[:2]) / max(orig.shape[:2]) if orig is not None else 1.0
+        print(f"[matcher] {name}: {len(kp)} keypoints from {path} "
+              f"({img.shape[1]}x{img.shape[0]}, {px_scale:.3g}x the size as captured)")
+        return Template(name, img, mask, kp, des, px_scale)
 
     @property
     def front(self) -> Template:
@@ -317,10 +330,16 @@ class Matcher:
         score = SideScore(good_matches=len(fm.good))
         if fm.M is None:
             return score
-        # Reject degenerate fits (e.g. RANSAC collapsing scattered matches to a point).
+        # Reject degenerate fits (e.g. RANSAC collapsing scattered matches to a point). The scale
+        # is relative to the template as captured, so the same coin in the same spot is 1.
         lo, hi = self.cfg["scale_range"]
-        if not lo <= math.hypot(fm.M[0, 0], fm.M[1, 0]) / f.scale <= hi:
+        scale = math.hypot(fm.M[0, 0], fm.M[1, 0]) / f.scale * t.px_scale
+        if not lo <= scale <= hi:
+            if fm.inliers >= self.cfg["min_inliers"]:  # a real match thrown away: say why
+                print(f"[matcher] {t.name}: rejected {fm.inliers} RANSAC inliers: scale {scale:.3f} "
+                      f"outside matching.scale_range [{lo:g}, {hi:g}]")
             return score
+        score.scale = scale
         dst = np.float32([f.kp[m.trainIdx].pt for m in fm.good])
         score.inliers = fm.inliers
         score.M = f.to_frame(fm.M)

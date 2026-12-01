@@ -25,7 +25,8 @@ camera:
 matching:
   min_inliers: 12          # below this the side is considered "not found"
   min_inliers_back: 8      # flipped coin: only decides "flip it" vs. "couldn't see the coin"
-  # Allowed template->frame scale. The templates come from this camera, so it should be
+  # Allowed coin size relative to the reference as captured (1 = same size, independent of
+  # assets.template_max_dim). The templates come from this camera, so it should be
   # near 1: tighten around the value printed in debug once the rig is fixed.
   scale_range: [0.8, 1.2]
 
