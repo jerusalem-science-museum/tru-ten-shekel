@@ -11,7 +11,11 @@ FONT = cv2.FONT_HERSHEY_SIMPLEX
 
 
 def _warp(t: Template, M: np.ndarray, size: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
-    """Template image and soft-edged alpha (HxWx1, 0..1) warped into the frame by M."""
+    """Template image and soft-edged alpha (HxWx1, 0..1) warped into the frame by M (front
+    matching template -> frame; t.warp_scale maps t's pixels to that template's)."""
+    if t.warp_scale != 1:
+        M = M.copy()
+        M[:, :2] *= t.warp_scale
     img = cv2.warpAffine(t.image, M, size, flags=cv2.INTER_LINEAR)
     mask = cv2.warpAffine(t.mask, M, size, flags=cv2.INTER_LINEAR)
     mask = cv2.GaussianBlur(mask, (5, 5), 0)                 # soften the edge slightly
@@ -23,41 +27,85 @@ def _gray3(img: np.ndarray) -> np.ndarray:
 
 
 def composite_xray(frame: np.ndarray, m: Matcher, M: np.ndarray, tint: dict) -> np.ndarray:
-    """The x-ray picture of the coin, M = reference template -> frame.
+    """The x-ray picture of the coin, M = front matching template -> frame.
 
-    Inside the coin (front template mask): the real coin from the frame (its ring) with
+    Inside the coin (the reference's coin mask): the real coin from the frame (its ring) with
     the modified coin's core (m.overlay) on top, mixed with the whole mirrored back
     (m.back_overlay) at weight m.back_weight, as if seen through the coin. Then the
-    whole coin is inverted / tinted. Outside: the frame (grayscale, dimmed)."""
-    h, w = frame.shape[:2]
+    whole coin is inverted / tinted. Outside: the frame (grayscale, dimmed).
+
+    Only the coin's bounding box is composited (a 5 MP Pi frame is ~10x the coin's area);
+    the rest is just the converted frame."""
     gray = tint.get("grayscale", True)
     conv = _gray3 if gray else (lambda x: x)
+    dim = float(tint.get("background_dim", 0.0)) if tint.get("enabled") else 0.0
+    out = conv(frame)
+    if dim:
+        out = (out.astype(np.float32) * (1.0 - dim)).astype(np.uint8)
 
-    background = conv(frame).astype(np.float32)
-    _, coin_alpha = _warp(m.front, M, (w, h))
+    # The coin's bounding box in the frame, with a margin for the soft edge.
+    h0, w0 = m.coin.image.shape[:2]
+    A = M.copy()
+    A[:, :2] *= m.coin.warp_scale
+    corners = cv2.transform(np.float32([[[0, 0], [w0, 0], [0, h0], [w0, h0]]]), A)[0]
+    x0, y0 = np.floor(corners.min(0)).astype(int) - 4
+    x1, y1 = np.ceil(corners.max(0)).astype(int) + 4
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(frame.shape[1], x1), min(frame.shape[0], y1)
+    if x1 <= x0 or y1 <= y0:
+        return out
+    out[y0:y1, x0:x1] = _composite_box(frame[y0:y1, x0:x1], m, M, (x0, y0), tint, conv, dim)
+    return out
+
+
+def _composite_box(frame: np.ndarray, m: Matcher, M: np.ndarray, origin: tuple[int, int],
+                   tint: dict, conv, dim: float) -> np.ndarray:
+    """composite_xray inside a box of the frame whose top-left corner is `origin`.
+    Grayscale (the default) is computed on one channel: a third of the work."""
+    M = M.copy()
+    M[:, 2] -= origin
+    h, w = frame.shape[:2]
+    gray = tint.get("grayscale", True)
+    if gray:  # single channel, alphas HxW
+        def chan(img):
+            return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
+
+        def warp(t):
+            img, a = _warp(t, M, (w, h))
+            return img, a[:, :, 0]
+    else:
+        def chan(img):
+            return img.astype(np.float32)
+
+        def warp(t):
+            return _warp(t, M, (w, h))
+
+    background = chan(frame)
+    _, coin_alpha = warp(m.coin)
 
     # Front layer: real coin (ring) + x-ray core.
-    xray, core_alpha = _warp(m.overlay, M, (w, h))
-    coin = background * (1.0 - core_alpha) + conv(xray).astype(np.float32) * core_alpha
+    xray, core_alpha = warp(m.overlay)
+    coin = background * (1.0 - core_alpha) + chan(xray) * core_alpha
 
     # Mirrored back, mixed over the whole coin.
     if m.back_overlay is not None and m.back_weight:
-        back, back_alpha = _warp(m.back_overlay, M, (w, h))
+        back, back_alpha = warp(m.back_overlay)
         a = m.back_weight * back_alpha
-        coin = coin * (1.0 - a) + conv(back).astype(np.float32) * a
+        coin = coin * (1.0 - a) + chan(back) * a
 
     if tint.get("invert"):
         coin = 255.0 - coin                                    # negative, like a radiograph (whole coin)
 
-    if tint.get("enabled"):
-        g = cv2.cvtColor(np.clip(coin, 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
-        coin = g[:, :, None] * np.float32(tint["color_bgr"])[None, None, :]
+    if tint.get("enabled"):  # colour: from here on 3 channels
+        g = coin if gray else cv2.cvtColor(np.clip(coin, 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY).astype(np.float32)
+        coin = (g / 255.0)[:, :, None] * np.float32(tint["color_bgr"])[None, None, :]
+        if gray:
+            background, coin_alpha = background[:, :, None], coin_alpha[:, :, None]
 
-    dim = float(tint.get("background_dim", 0.0)) if tint.get("enabled") else 0.0
     background *= 1.0 - dim
 
-    out = coin * coin_alpha + background * (1.0 - coin_alpha)
-    return np.clip(out, 0, 255).astype(np.uint8)
+    out = np.clip(coin * coin_alpha + background * (1.0 - coin_alpha), 0, 255).astype(np.uint8)
+    return cv2.cvtColor(out, cv2.COLOR_GRAY2BGR) if out.ndim == 2 else out
 
 
 def sweep(raw: np.ndarray, xray: np.ndarray, progress: float, cfg: dict) -> np.ndarray:
@@ -176,6 +224,8 @@ def debug_view(frame: np.ndarray, result: MatchResult, templates: dict[str, Temp
 
     for name, score in result.scores.items():
         color = colors.get(name, (255, 255, 0))
+        if score.skipped:
+            continue
         if score.inlier_pts is not None:
             for x, y in score.inlier_pts.astype(int):
                 cv2.circle(out, (int(x), int(y)), round(4 * k), color, -1)
@@ -198,7 +248,8 @@ def debug_view(frame: np.ndarray, result: MatchResult, templates: dict[str, Temp
         lines.append(f"angle: {result.angle_deg:.1f} deg   scale: {result.scale:.3f}")
     for name, s in result.scores.items():
         ratio = s.inliers / s.good_matches if s.good_matches else 0
-        lines.append(f"{name}: inliers {s.inliers} / good {s.good_matches} ({ratio:.0%})")
+        lines.append(f"{name}: skipped (front matched)" if s.skipped else
+                     f"{name}: inliers {s.inliers} / good {s.good_matches} ({ratio:.0%})")
 
     for i, line in enumerate(lines):
         org = (round(15 * k), round((35 + 32 * i) * k))

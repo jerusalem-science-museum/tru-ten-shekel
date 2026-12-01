@@ -35,10 +35,14 @@ class Template:
     mask: np.ndarray         # uint8, 255 inside the coin
     keypoints: list
     descriptors: np.ndarray | None
-    # Loaded size / size as captured (<= 1: templates are shrunk to assets.template_max_dim).
-    # Multiplying a match's scale by this makes it relative to the camera's own pixels, so the
-    # same coin in the same spot measures 1 whatever template_max_dim is.
+    # This image's size / its size as captured (matching templates are shrunk so the coin is
+    # matching.coin_px across). Multiplying a match's scale by this makes it relative to the
+    # camera's own pixels, so the same coin in the same spot measures 1.
     px_scale: float = 1.0
+    # Overlays only: image pixels -> front matching template pixels. The overlays stay at the
+    # aligned files' full size (sharp x-ray) while matching uses a smaller reference.
+    warp_scale: float = 1.0
+    index: object | None = None              # FLANN index of the descriptors (matching templates)
 
 
 @dataclass
@@ -60,6 +64,7 @@ class SideScore:
     M: np.ndarray | None = None              # 2x3, template -> full-res frame
     inlier_pts: np.ndarray | None = None     # Nx2, full-res frame coords
     scale: float | None = None               # coin size vs. the template as captured (1 = same)
+    skipped: bool = False                    # not tried (the back, once the front matched)
 
 
 @dataclass
@@ -104,14 +109,27 @@ class MatchResult:
         return self.scores[self.side].scale if self.side else None
 
     def summary(self) -> str:
-        parts = [f"{n}: {s.inliers} inliers / {s.good_matches} good" for n, s in self.scores.items()]
+        parts = [f"{n}: skipped" if s.skipped else f"{n}: {s.inliers} inliers / {s.good_matches} good"
+                 for n, s in self.scores.items()]
         head = f"side={self.side}"
         if self.side:
             head += f" angle={self.angle_deg:.1f}deg scale={self.scale:.3f}"
         return head + " | " + ", ".join(parts)
 
 
-def load_image(path: str, max_dim: int) -> tuple[np.ndarray, np.ndarray]:
+def coin_diameter(mask: np.ndarray) -> float:
+    """Diameter in pixels of the coin in a coin mask (from its area)."""
+    return 2 * math.sqrt(max(1, np.count_nonzero(mask > 127)) / math.pi)
+
+
+def resize_by(img: np.ndarray, mask: np.ndarray, s: float) -> tuple[np.ndarray, np.ndarray]:
+    if s == 1:
+        return img, mask
+    img = cv2.resize(img, None, fx=s, fy=s, interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_LINEAR)
+    return img, cv2.resize(mask, (img.shape[1], img.shape[0]), interpolation=cv2.INTER_LINEAR)
+
+
+def load_image(path: str, max_dim: int | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Return (BGR image, coin mask). Uses the PNG alpha channel as mask if present,
     otherwise assumes the coin fills the image and uses the inscribed circle."""
     img = cv2.imread(path, cv2.IMREAD_UNCHANGED)
@@ -128,7 +146,7 @@ def load_image(path: str, max_dim: int) -> tuple[np.ndarray, np.ndarray]:
         mask = np.zeros((h, w), np.uint8)
         cv2.circle(mask, (w // 2, h // 2), min(w, h) // 2, 255, -1)
 
-    s = max_dim / max(img.shape[:2])
+    s = max_dim / max(img.shape[:2]) if max_dim else 1.0
     if s < 1:
         img = cv2.resize(img, None, fx=s, fy=s, interpolation=cv2.INTER_AREA)
         mask = cv2.resize(mask, (img.shape[1], img.shape[0]), interpolation=cv2.INTER_NEAREST)
@@ -140,9 +158,9 @@ class Matcher:
         self.cfg = cfg["matching"]
         self.full_cfg = cfg
         assets = cfg["assets"]
-        self.max_dim = assets["template_max_dim"]
+        self.coin_px = float(self.cfg.get("coin_px") or 0)  # 0/null = match at full resolution
         self.sift = cv2.SIFT_create(nfeatures=self.cfg["sift_features"])
-        self.bf = cv2.BFMatcher(cv2.NORM_L2)
+        self.bf = cv2.BFMatcher(cv2.NORM_L2)  # exact, for --diagnose; runtime matching uses FLANN
         self.crop_cfg = cfg.get("crop") or {}
         if self.crop_cfg.get("x") is None or not self.crop_cfg.get("radius"):
             print(f"[matcher] WARNING: no crop recorded for profile '{cfg.get('profile')}', matching the "
@@ -170,11 +188,19 @@ class Matcher:
                   f"Capture one with: python main.py --capture-template (key 3)")
             ref_path = assets["front"]
 
+        # reference_aligned.png has the size reference.png had when --align loaded it, so its
+        # size as captured is reference.png's.
+        front_captured = assets["reference"] if self.aligned else None
+        # The front at its file size: the coin's outline in the x-ray (and the overlays' frame).
+        img, mask = load_image(ref_path)
+        native = self._native_scale(img, front_captured or ref_path)
+        # The frame is shrunk by the same factor as the front template, so the coin is
+        # matching.coin_px across in both (the templates come from this camera).
+        self.frame_scale = self._match_scale(mask, native) * native if self.coin_px else 1.0
+        front = self.make_template("front", ref_path, captured=front_captured)
+        self.coin = Template("coin", img, mask, [], None, warp_scale=max(front.image.shape[:2]) / max(img.shape[:2]))
         self.templates: dict[str, Template] = {
-            # reference_aligned.png has the size reference.png had when loaded, so its size
-            # as captured is reference.png's.
-            "front": self.make_template("front", ref_path,
-                                        captured=assets["reference"] if self.aligned else None),
+            "front": front,
             # As captured, only detects a flip. Core only (matching.back_core_only): the ring
             # lettering differs between mint years, so it would not match the visitor's coin.
             "back": self.make_template("back", assets["back"],
@@ -200,11 +226,11 @@ class Matcher:
                                  f"(or set overlay.back_weight: 0)")
             print(f"[matcher] WARNING: {path} missing, x-ray without the back. Run: python main.py --align")
             return None
-        img, mask = load_image(path, self.max_dim)
-        if img.shape[:2] != self.front.image.shape[:2]:
+        img, mask = load_image(path)
+        if img.shape[:2] != self.coin.image.shape[:2]:
             print(f"[matcher] WARNING: back overlay size {img.shape[1]}x{img.shape[0]} != reference size. "
                   f"Re-run: python main.py --align")
-        return Template("back_xray", img, mask, [], None)
+        return Template("back_xray", img, mask, [], None, warp_scale=self.coin.warp_scale)
 
     def _load_overlay(self, assets: dict, required: bool) -> Template | None:
         """The x-ray image in the front template's pixel coordinates, so the frame
@@ -224,11 +250,11 @@ class Matcher:
             if min(made) < newest_src:
                 print("[matcher] WARNING: reference.png, xray.png or back.png changed after the aligned "
                       "images were made. Re-run: python main.py --align")
-        img, mask = load_image(path, self.max_dim)
-        if img.shape[:2] != self.front.image.shape[:2]:
+        img, mask = load_image(path)
+        if img.shape[:2] != self.coin.image.shape[:2]:
             print(f"[matcher] WARNING: overlay size {img.shape[1]}x{img.shape[0]} != reference size. "
                   f"Re-run: python main.py --align")
-        return Template("xray", img, self.core_mask(mask), [], None)
+        return Template("xray", img, self.core_mask(mask), [], None, warp_scale=self.coin.warp_scale)
 
     def core_mask(self, coin_mask: np.ndarray) -> np.ndarray:
         """Restrict the overlay to the inner core, so the real coin's silver ring (whose
@@ -247,19 +273,42 @@ class Matcher:
         alpha = np.clip((frac - r) / feather + 0.5, 0, 1)        # 1 inside, ramps to 0 across the edge
         return np.minimum(coin_mask, (alpha * 255).astype(np.uint8))
 
+    @staticmethod
+    def _native_scale(img: np.ndarray, captured: str) -> float:
+        """Size of img / size of the image as captured (the file `captured`)."""
+        orig = cv2.imread(captured, cv2.IMREAD_UNCHANGED)
+        return max(img.shape[:2]) / max(orig.shape[:2]) if orig is not None else 1.0
+
+    def _match_scale(self, mask: np.ndarray, native: float) -> float:
+        """Resize factor that makes the coin matching.coin_px across (never enlarges past
+        the size as captured)."""
+        if not self.coin_px:
+            return 1.0
+        return min(1.0 / native, self.coin_px / coin_diameter(mask))
+
     def make_template(self, name: str, path: str, core_only: bool = False,
                       captured: str | None = None) -> Template:
-        """captured: the file with the template's size as captured, if not `path` itself."""
-        img, mask = load_image(path, self.max_dim)
+        """A matching template, shrunk so the coin is matching.coin_px across.
+        captured: the file with the template's size as captured, if not `path` itself."""
+        img, mask = load_image(path)
+        native = self._native_scale(img, captured or path)
+        s = self._match_scale(mask, native)
+        img, mask = resize_by(img, mask, s)
+        mask = np.where(mask > 127, 255, 0).astype(np.uint8)
+        coin_d = coin_diameter(mask)
         if core_only:
             mask = self.core_mask(mask)
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         kp, des = self.sift.detectAndCompute(gray, mask)
-        orig = cv2.imread(captured or path, cv2.IMREAD_UNCHANGED)
-        px_scale = max(img.shape[:2]) / max(orig.shape[:2]) if orig is not None else 1.0
+        index = None
+        if des is not None and len(des) >= 2:
+            index = cv2.FlannBasedMatcher({"algorithm": 1, "trees": 4}, {"checks": 32})  # KD-trees
+            index.add([des])
+            index.train()
         print(f"[matcher] {name}: {len(kp)} keypoints from {path} "
-              f"({img.shape[1]}x{img.shape[0]}, {px_scale:.3g}x the size as captured)")
-        return Template(name, img, mask, kp, des, px_scale)
+              f"({img.shape[1]}x{img.shape[0]}, coin {coin_d:.0f} px, "
+              f"{native * s:.3g}x the size as captured)")
+        return Template(name, img, mask, kp, des, native * s, index=index)
 
     @property
     def front(self) -> Template:
@@ -268,11 +317,20 @@ class Matcher:
     # --- core feature matching ------------------------------------------------
     def match_features(self, t: Template, kp, des, ransac_threshold: float) -> FeatureMatch:
         fm = FeatureMatch()
-        if t.descriptors is None or des is None or len(des) < 2:
+        if t.index is None or des is None or len(des) < 2:
             return fm
-        for pair in self.bf.knnMatch(t.descriptors, des, k=2):
-            if len(pair) == 2 and pair[0].distance < self.cfg["ratio_test"] * pair[1].distance:
-                fm.good.append(pair[0])
+        # Approximate nearest neighbours (FLANN, KD-trees built once per template): each frame
+        # feature against the template's. Stored template -> frame like cv2.DMatch elsewhere.
+        ratio = self.cfg["ratio_test"]
+        for pair in t.index.knnMatch(des, k=2):
+            if len(pair) == 2 and pair[0].distance < ratio * pair[1].distance:
+                fm.good.append(cv2.DMatch(pair[0].trainIdx, pair[0].queryIdx, pair[0].distance))
+        if fm.good:  # one frame feature per template feature: keep the closest
+            best: dict[int, cv2.DMatch] = {}
+            for g in fm.good:
+                if g.queryIdx not in best or g.distance < best[g.queryIdx].distance:
+                    best[g.queryIdx] = g
+            fm.good = list(best.values())
         if len(fm.good) < 3:
             return fm
         src = np.float32([t.keypoints[m.queryIdx].pt for m in fm.good])
@@ -300,11 +358,11 @@ class Matcher:
         return x0, y0, x1, y1
 
     def detect(self, frame: np.ndarray) -> Features:
-        """SIFT features of the matched region (the crop, else the whole frame), downscaled
-        to matching.frame_max_dim."""
+        """SIFT features of the matched region (the crop, else the whole frame), shrunk like
+        the templates so the coin is about matching.coin_px across."""
         rect = self.crop_rect(frame.shape)
         region = frame if rect is None else frame[rect[1]:rect[3], rect[0]:rect[2]]
-        s = min(1.0, self.cfg["frame_max_dim"] / max(region.shape[:2]))
+        s = min(1.0, self.frame_scale)
         small = cv2.resize(region, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else region
         kp, des = self.sift.detectAndCompute(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), None)
         return Features(kp, des, s, (0, 0) if rect is None else (rect[0], rect[1]), small)
@@ -312,8 +370,11 @@ class Matcher:
     def match(self, frame: np.ndarray) -> MatchResult:
         f = self.detect(frame)
         result = MatchResult(side=None, crop=self.crop_rect(frame.shape))
-        for name, t in self.templates.items():
-            result.scores[name] = self._score(t, f)
+        result.scores["front"] = self._score(self.front, f)
+        if result.scores["front"].inliers >= self.cfg["min_inliers"]:
+            result.scores["back"] = SideScore(skipped=True)  # only needed to tell "flip it" from "not found"
+        else:
+            result.scores["back"] = self._score(self.templates["back"], f)
 
         # The back has its own (lower) threshold: it only decides "flip it" vs. "not found",
         # so a false positive there is cheap, and its core-only template has fewer features.

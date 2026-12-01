@@ -145,7 +145,8 @@ cropped): the Pi camera's frame is 4:3.
 Shared settings are in `config.yaml` (timings, texts, grayscale x-ray and tint, tint off by default);
 camera-dependent ones in the profile file (matching thresholds, `scale_range`, crop). Run with `--debug`,
 capture, press `D`, and check the inlier counts / angle / scale and the `[match] ... ms` time
-in the console. Once the rig is fixed, tighten `matching.scale_range` around the observed scale.
+in the console. Speed: `matching.coin_px` (the coin's size in pixels during matching; work grows
+with its square) and `matching.sift_features`. The x-ray itself always uses the full-size images. Once the rig is fixed, tighten `matching.scale_range` around the observed scale.
 
 ## Diagnosing matching
 

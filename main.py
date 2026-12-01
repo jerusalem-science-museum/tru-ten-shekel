@@ -268,9 +268,10 @@ def run_photo_mode(cfg: dict, app: App, cap, camera, win: str) -> None:
         if key in (ord("q"), 27):
             break
         elif key == ord(" "):
-            # Two reads: the first can be a frame queued before the key press (webcam buffer).
+            # Webcam: two reads, the first can be a frame queued before the key press.
+            # Picamera2 already returns a frame started after the request.
             frame = None
-            for _ in range(2):
+            for _ in range(1 if cfg["camera"].get("backend") == "picamera2" else 2):
                 ok, f = cap.read()
                 frame = f if ok else frame
             if frame is None:

@@ -12,7 +12,8 @@ assets:                  # file names inside assets/<profile>/ (each camera has 
   reference_aligned: reference_aligned.png  # the match target
   xray_aligned: xray_aligned.png            # the overlay
   back_aligned: back_aligned.png            # mirrored left-right, as seen through the coin from the front
-  template_max_dim: 800    # templates are resized so their longest side is this
+  template_max_dim: 800    # --align writes the aligned images (the x-ray overlay) at most this big.
+                           # Matching uses its own, smaller size: matching.coin_px
 
 capture_template:          # used by capture_template.py / main.py --capture-template
   detect_max_dim: 1920     # circle detection resolution. 1920 = full res (640 was coarse and jumpy, but faster)
@@ -26,10 +27,10 @@ capture_template:          # used by capture_template.py / main.py --capture-tem
   margin: 0.02             # extra crop around the detected rim
 
 matching:
-  frame_max_dim: 1920      # the matched region (the profile's crop, else the whole frame) is
-                           # downscaled to this for SIFT. Keep the coin at full res: on the
-                           # webcam (~480 px coin) downscaling cost half the inliers
-  sift_features: 0         # 0 = unlimited
+  coin_px: 450             # templates and the matched region (crop) are shrunk so the coin is about
+                           # this many pixels across for SIFT: the main speed knob (work grows with
+                           # its square). The webcam matched well at ~480. null = full resolution
+  sift_features: 2000      # at most this many features per template / photo (the strongest). 0 = unlimited
   ratio_test: 0.8          # Lowe's ratio test
   ransac_threshold: 5.0    # pixels (in downscaled frame)
   # min_inliers, min_inliers_back and scale_range are in the camera profile.
