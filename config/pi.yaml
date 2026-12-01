@@ -15,7 +15,7 @@ camera:
   exposure_us: 20000    # b/B. Microseconds; capped by the frame time of the sensor mode
   analogue_gain: 1      # g/G. 1 = no gain
   red_gain: 1.8         # w/W. White balance: red colour gain
-  blue_gain: 1.6        # e/E. White balance: blue colour gain
+  blue_gain: 1.4        # e/E. White balance: blue colour gain
   adjust_steps:         # change per key press
     exposure_us: 1000
     analogue_gain: 0.25
