@@ -1,32 +1,17 @@
-# X-ray coin exhibit configuration
+# X-ray coin exhibit configuration: shared by every camera.
+# The active camera profile, config/<profile>.yaml (webcam or pi, chosen by --profile, default
+# pi on a Raspberry Pi and webcam elsewhere), is merged over this file: it holds the camera
+# section, the matching crop and anything else that depends on the camera.
 
-camera:
-  index: 1           # overridden by --source
-  fourcc: MJPG        # compressed stream; uncompressed YUY2 at 1080p is often ~5 fps over USB. null = driver default
-  width: 1920
-  height: 1080
-  # Fixed image parameters (no auto modes), applied as soon as the camera opens, so
-  # colours and brightness never drift. Tune live in --debug or the capture tool
-  # (lowercase key lowers, shift raises), then P writes them back here.
-  exposure: -8          # b/B. DirectShow: ~log2(seconds), -6 = 1/64 s
-  gain: 5               # g/G
-  wb_temperature: 4700  # w/W. Kelvin
-  focus: -1              # f/F. Driver units; 0 is often infinity
-  adjust_steps:         # change per key press
-    exposure: 1
-    gain: 5
-    wb_temperature: 200
-    focus: 5
-
-assets:
-  reference: assets/reference.png  # normal coin, palm side. Source of the match target (falls back to xray.png if missing).
-  front: assets/xray.png   # modified coin, palm side. Source of the overlay.
-  back: assets/back.png    # reverse side. Matched as-is, only to detect a flipped coin.
+assets:                  # file names inside assets/<profile>/ (each camera has its own templates)
+  reference: reference.png  # normal coin, palm side. Source of the match target (falls back to xray.png if missing).
+  front: xray.png   # modified coin, palm side. Source of the overlay.
+  back: back.png    # reverse side. Matched as-is, only to detect a flipped coin.
   # Made by --align: the photos rotated so the coin's stripes are vertical (one shared
   # frame, the reference template's size, coin centred).
-  reference_aligned: assets/reference_aligned.png  # the match target
-  xray_aligned: assets/xray_aligned.png            # the overlay
-  back_aligned: assets/back_aligned.png            # mirrored left-right, as seen through the coin from the front
+  reference_aligned: reference_aligned.png  # the match target
+  xray_aligned: xray_aligned.png            # the overlay
+  back_aligned: back_aligned.png            # mirrored left-right, as seen through the coin from the front
   template_max_dim: 800    # templates are resized so their longest side is this
 
 capture_template:          # used by capture_template.py / main.py --capture-template
@@ -41,19 +26,13 @@ capture_template:          # used by capture_template.py / main.py --capture-tem
   margin: 0.02             # extra crop around the detected rim
 
 matching:
-  frame_max_dim: 1920      # captured frame is downscaled to this for SIFT. 1920 = full res:
-                           # the coin is only ~480 px, downscaling cost half the inliers
+  frame_max_dim: 1920      # the matched region (the profile's crop, else the whole frame) is
+                           # downscaled to this for SIFT. Keep the coin at full res: on the
+                           # webcam (~480 px coin) downscaling cost half the inliers
   sift_features: 0         # 0 = unlimited
   ratio_test: 0.8          # Lowe's ratio test
   ransac_threshold: 5.0    # pixels (in downscaled frame)
-  min_inliers: 12          # below this the side is considered "not found"
-  # Back side (flipped coin): only decides "flip it" vs. "couldn't see the coin", so it can
-  # be lower. Tune on the rig with --diagnose on a back-up capture. null = min_inliers.
-  min_inliers_back: 8
-  back_core_only: true     # match only the back's inner core (overlay.core_radius_frac): ring text varies by year
-  # Allowed template->frame scale. Once the rig is fixed, tighten this around
-  # the value printed in debug (e.g. [0.9*x, 1.1*x]) to kill false positives.
-  scale_range: [0.8, 1.2]  # rig measured 0.977 (debug/capture_20261109_130132.png)
+  # min_inliers, min_inliers_back and scale_range are in the camera profile.
 
 # How `python main.py --align` straightens the three photos (run once, after capturing
 # any of them): each is rotated so the stripes on the left of the core are vertical.
@@ -62,10 +41,7 @@ xray_alignment:
   stripe_radius: [0.3, 0.68]  # the stripes are looked for between these fractions of the coin radius
                               # (left half). The core only: on the modified coin the ring's stripes
                               # sit a few degrees off the core's, and only the core is overlaid
-  manual_deg:              # null = detect. Else counter-clockwise degrees, as printed by --align
-    reference: null        # (for back: the rotation before mirroring)
-    xray: null
-    back: null
+  # manual_deg (per-image angle overrides) is in the camera profile.
 
 # Which part of xray_aligned.png is shown. Only the inner core by default: the silver
 # ring's lettering differs between coin variants, so the visitor's real ring stays.
@@ -86,7 +62,7 @@ timing:
 
 display:
   window_name: X-Ray
-  fullscreen: true
+  fullscreen: true         # the picture is scaled to fit the screen and letterboxed (never cropped)
 
 # X-ray look. Starts as pass-through (no colour changes).
 tint:
@@ -103,8 +79,8 @@ sweep:
 
 text:
   instructions:
-    - "Place a 10 NIS coin palm-side up"
-    - "Close the lid and press the button"
+    - "Place a 10 NIS coin palm-side up in the tray"
+    - "Slide the tray in and press the button"
   flipped:
     - "That's the back of the coin"
     - "Flip it to the front and try again"

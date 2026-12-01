@@ -1,23 +1,25 @@
 """X-ray 10 NIS coin exhibit.
 
 Usage:
-    python main.py [--source 0] [--debug] [--config config.yaml]
+    python main.py [--source 0] [--debug] [--profile webcam|pi] [--config config.yaml]
     python main.py --capture-template               # capture + crop coin templates (1/2/3 = front/back/reference)
     python main.py --align                          # once: straighten the coin photos by their stripes
     python main.py --diagnose [frame.png ...]       # write matching diagnostics to debug/
 
+--profile picks the camera: config/<profile>.yaml over config.yaml, templates in
+assets/<profile>/. Default: pi on a Raspberry Pi, webcam elsewhere.
+
 Keys:
-    Space  capture button (only works while the case is closed).
-           In --debug: toggles the x-ray, no case needed (C is not used).
-    C      toggle the simulated case microswitch (open/closed, not in --debug)
+    Space  capture button (only works while the tray is in).
+           In --debug: toggles the x-ray, no tray needed (C is not used).
+    C      toggle the simulated tray-in switch (in/out, not in --debug)
     D      toggle the diagnostic view (--debug only)
     S      save the last captured frame to debug/ (--debug only, for --diagnose)
-    b / B  lower / raise camera exposure (--debug only)
-    g / G  lower / raise camera gain (--debug only)
-    w / W  lower / raise white balance temperature (--debug only)
-    f / F  lower / raise focus (--debug only)
+    Camera (--debug only; lowercase lowers, shift raises):
+      webcam: b/B exposure, g/G gain, w/W white balance, f/F focus
+      pi:     b/B exposure, g/G gain, w/W red gain, e/E blue gain
     o / O  lower / raise the back blend weight, overlay.back_weight (--debug only)
-    P      save the camera values and the back weight to config.yaml (--debug only)
+    P      save the camera values (profile file) and the back weight (config.yaml) (--debug only)
     Q/Esc  quit
 """
 
@@ -33,23 +35,23 @@ import numpy as np
 from xray import render
 from xray.hardware import DummyHardware
 from xray.matcher import Matcher, MatchResult
-from xray.setup import DEFAULT_CONFIG, CameraControl, load_config, open_camera, save_config_values
+from xray.setup import DEFAULT_CONFIG, PROFILES, default_profile, load_config, open_camera, save_config_values
 
 IDLE, SWEEP, XRAY, MESSAGE = "idle", "sweep", "xray", "message"
 
-# Shown in --debug mode. Keep in sync with the key handling in main().
-KEY_LEGEND = [
-    ("Space", "x-ray on / off"),
-    ("D", "debug view"),
-    ("S", "save captured frame"),
-    ("b / B", "exposure - / +"),
-    ("g / G", "gain - / +"),
-    ("w / W", "white balance - / +"),
-    ("f / F", "focus - / +"),
-    ("o / O", "back weight - / +"),
-    ("P", "save camera values + back weight"),
-    ("Q / Esc", "quit"),
-]
+
+def key_legend(camera) -> list[tuple[str, str]]:
+    """Shown in --debug mode. Keep in sync with the key handling in main(). The camera keys
+    depend on the backend (camera.legend())."""
+    return [
+        ("Space", "x-ray on / off"),
+        ("D", "debug view"),
+        ("S", "save captured frame"),
+        *camera.legend(),
+        ("o / O", "back weight - / +"),
+        ("P", "save camera values + back weight"),
+        ("Q / Esc", "quit"),
+    ]
 
 
 class App:
@@ -59,7 +61,9 @@ class App:
         self.hw = hw
         self.debug = debug
         self.debug_view = False
-        self.camera: CameraControl | None = None  # set by main()
+        self.camera = None  # camera control (setup.CameraControl / picam.PiCameraControl), set by main()
+        self.screen: tuple[int, int] | None = None  # display (w, h); None = show frames as they are
+        self._scaled: dict[str, tuple] = {}  # captured / x-ray images scaled to the screen, see _fit()
 
         self.state = IDLE
         self.state_since = time.monotonic()
@@ -73,21 +77,22 @@ class App:
         self.state = state
         self.state_since = time.monotonic()
 
-    def case_closed(self) -> bool:
-        """--debug ignores the case: Space alone toggles the x-ray."""
-        return self.debug or self.hw.is_case_closed()
+    def tray_in(self) -> bool:
+        """--debug ignores the tray: Space alone toggles the x-ray."""
+        return self.debug or self.hw.is_tray_in()
 
     # --- triggers ----------------------------------------------------------
     def on_capture_button(self, frame: np.ndarray) -> None:
         """Physical button handler. Kept separate so any other trigger can call
         capture_and_show_xray() directly."""
-        if not self.case_closed():
-            print("[app] button ignored: case is open")
+        if not self.tray_in():
+            print("[app] button ignored: the tray is out")
             return
         self.capture_and_show_xray(frame)
 
     def capture_and_show_xray(self, frame: np.ndarray) -> None:
         self.captured = frame.copy()
+        self._scaled.clear()
         t0 = time.perf_counter()
         self.result = self.matcher.match(self.captured)
         print(f"[match] {self.result.summary()} ({(time.perf_counter() - t0) * 1000:.0f} ms)")
@@ -103,6 +108,7 @@ class App:
         self.xray_img = render.composite_xray(
             self.captured, self.matcher, self.result.M, self.cfg["tint"]
         )
+        self._scaled.pop("xray", None)
         self._set_state(SWEEP)
 
     def adjust_back_weight(self, sign: int) -> None:
@@ -115,6 +121,7 @@ class App:
         print(f"[app] back weight {w:g}  (P saves to config.yaml)")
         if self.state in (SWEEP, XRAY) and self.result is not None and self.result.M is not None:
             self.xray_img = render.composite_xray(self.captured, self.matcher, self.result.M, self.cfg["tint"])
+            self._scaled.pop("xray", None)
 
     def save_back_weight(self) -> None:
         path = Path(self.cfg["config_path"])
@@ -147,7 +154,7 @@ class App:
         elif pressed and self.debug:
             self._set_state(IDLE)  # --debug: Space toggles the x-ray (or dismisses a message) off
         elif self.state in (SWEEP, XRAY):
-            if not self.case_closed():
+            if not self.tray_in():
                 self._set_state(IDLE)
             elif self.state == SWEEP and elapsed >= timing["sweep_seconds"]:
                 self._set_state(XRAY)
@@ -158,29 +165,51 @@ class App:
             if elapsed >= timing["message_seconds"]:
                 self._set_state(IDLE)
 
+    def _fit(self, name: str, img: np.ndarray) -> np.ndarray:
+        """A still image (captured / xray) scaled to the screen, cached: rescaling a 5 MP
+        Pi frame every display frame would cost more than the drawing itself."""
+        cached = self._scaled.get(name)
+        if cached is None or cached[0] != self.screen:
+            cached = self._scaled[name] = (self.screen, render.fit(img, self.screen))
+        return cached[1]
+
     def render(self, frame: np.ndarray) -> np.ndarray:
+        """The picture to show, scaled to fit the screen and letterboxed to its aspect ratio."""
         elapsed = time.monotonic() - self.state_since
         show_debug = self.debug and self.debug_view and self.result is not None
 
+        def debug_img() -> np.ndarray:
+            return render.fit(render.debug_view(self.captured, self.result, self.matcher.templates), self.screen)
+
         if self.state == IDLE:
-            out = render.text_panel(frame, self.cfg["text"]["instructions"])
+            if self.debug:  # where the matcher will look; drawn before scaling, in frame pixels
+                frame = render.draw_crop(frame.copy(), self.matcher.crop_rect(frame.shape))
+            out = render.text_panel(render.fit(frame, self.screen), self.cfg["text"]["instructions"])
         elif self.state == SWEEP:
             progress = elapsed / self.cfg["timing"]["sweep_seconds"]
-            out = render.sweep(self.captured, self.xray_img, progress, self.cfg["sweep"])
+            out = render.sweep(self._fit("captured", self.captured), self._fit("xray", self.xray_img),
+                               progress, self.cfg["sweep"])
         elif self.state == XRAY:
-            out = (render.debug_view(self.captured, self.result, self.matcher.templates)
-                   if show_debug else self.xray_img)
+            out = debug_img() if show_debug else self._fit("xray", self.xray_img)
         else:  # MESSAGE
-            base = (render.debug_view(self.captured, self.result, self.matcher.templates)
-                    if show_debug else frame)
+            base = debug_img() if show_debug else render.fit(frame, self.screen)
             out = render.text_panel(base, self.message)
 
         if self.debug:
             label = (f"{self.fps:.0f} fps  state: {self.state}  {self.camera.status()}  "
                      f"back {self.matcher.back_weight:g}  [D] debug view: {'on' if self.debug_view else 'off'}")
             out = render.corner_label(out, label) if not show_debug else out
-            out = render.legend(out, KEY_LEGEND)
-        return out
+            out = render.legend(out, key_legend(self.camera))
+        return render.letterbox(out, self.screen)
+
+
+def screen_size(win: str) -> tuple[int, int] | None:
+    """The fullscreen window's size in pixels, or None while it is not known yet."""
+    try:
+        _, _, w, h = cv2.getWindowImageRect(win)
+    except cv2.error:
+        return None
+    return (w, h) if w > 0 and h > 0 else None
 
 
 def main() -> None:
@@ -188,16 +217,19 @@ def main() -> None:
     parser.add_argument("--source", type=int, default=None, help="webcam index (default: config)")
     parser.add_argument("--debug", action="store_true", help="enable the diagnostic view (D key)")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))
+    parser.add_argument("--profile", choices=PROFILES, default=None,
+                        help="camera profile: config/<profile>.yaml + assets/<profile>/ "
+                             f"(default here: {default_profile()})")
     parser.add_argument("--capture-template", action="store_true",
                         help="capture and crop coin templates (1/2/3 = front/back/reference) "
                              "instead of running the exhibit")
     parser.add_argument("--align", action="store_true",
-                        help="straighten reference/xray/back.png by their stripes once -> assets/*_aligned.png")
+                        help="straighten reference/xray/back.png by their stripes once -> assets/<profile>/*_aligned.png")
     parser.add_argument("--diagnose", nargs="*", metavar="FRAME",
                         help="write matching diagnostics to debug/ (optionally for saved frames)")
     args = parser.parse_args()
 
-    cfg = load_config(args.config)
+    cfg = load_config(args.config, args.profile)
     index = args.source if args.source is not None else cfg["camera"]["index"]
 
     if args.capture_template:
@@ -226,6 +258,7 @@ def main() -> None:
         cv2.setWindowProperty(win, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
 
     last = time.perf_counter()
+    frames = 0
     try:
         while True:
             ok, frame = cap.read()
@@ -237,6 +270,10 @@ def main() -> None:
             now = time.perf_counter()
             app.fps = 0.9 * app.fps + 0.1 / max(now - last, 1e-6)
             last = now
+
+            if cfg["display"]["fullscreen"] and frames % 30 == 0:
+                app.screen = screen_size(win)  # cheap; re-read now and then in case it changes
+            frames += 1
 
             app.update(frame)
             cv2.imshow(win, app.render(frame))
@@ -254,7 +291,7 @@ def main() -> None:
             elif key == ord(" "):
                 hw.sim_press_button()
             elif key == ord("c") and not args.debug:
-                hw.sim_toggle_case()
+                hw.sim_toggle_tray()
             elif key == ord("d") and args.debug:
                 app.debug_view = not app.debug_view
             elif key == ord("s") and args.debug:

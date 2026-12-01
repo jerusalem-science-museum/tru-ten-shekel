@@ -1,0 +1,45 @@
+# Camera profile "pi": the scanner's Raspberry Pi camera (OV5647 on CSI) through Picamera2.
+# Merged over config.yaml; templates in assets/pi/. Select with --profile pi (the default on
+# a Raspberry Pi).
+
+camera:
+  backend: picamera2
+  index: 0           # libcamera camera number, overridden by --source
+  # 2592x1944 = the full sensor (the 1080p mode is a centre crop that cuts off the tray).
+  # 1296x972 = the full field binned: smoother preview, but half the coin pixels.
+  width: 2592
+  height: 1944
+  # Fixed image parameters (no auto exposure, no auto white balance), applied as soon as the
+  # camera opens. Tune live in --debug or the capture tool (lowercase key lowers, shift
+  # raises), then P writes them back here. The lens is focused by hand (no focus control).
+  exposure_us: 20000    # b/B. Microseconds; capped by the frame time of the sensor mode
+  analogue_gain: 1      # g/G. 1 = no gain
+  red_gain: 1.8         # w/W. White balance: red colour gain
+  blue_gain: 1.6        # e/E. White balance: blue colour gain
+  adjust_steps:         # change per key press
+    exposure_us: 1000
+    analogue_gain: 0.25
+    red_gain: 0.05
+    blue_gain: 0.05
+
+matching:
+  min_inliers: 12          # below this the side is considered "not found"
+  min_inliers_back: 8      # flipped coin: only decides "flip it" vs. "couldn't see the coin"
+  # Allowed template->frame scale. The templates come from this camera, so it should be
+  # near 1: tighten around the value printed in debug once the rig is fixed.
+  scale_range: [0.8, 1.2]
+
+xray_alignment:
+  manual_deg:              # null = detect. Else counter-clockwise degrees, as printed by --align
+    reference: null        # (for back: the rotation before mirroring)
+    xray: null
+    back: null
+
+# Matching looks only at a square around where the coin lies in the tray: much faster SIFT
+# on the Pi. Recorded automatically when the reference template is captured (key 3 in
+# --capture-template). null = match the whole frame (with a warning).
+crop:
+  x: null                  # coin centre, full-frame pixels
+  y: null
+  radius: null             # coin radius, full-frame pixels
+  size: 3.0                # crop side, in coin radii (2 = exactly the coin; the rest is play in the tray)

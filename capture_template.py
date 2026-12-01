@@ -1,23 +1,25 @@
-"""Capture a coin template (assets/reference.png, xray.png or back.png) from the camera.
+"""Capture a coin template (reference.png, xray.png or back.png in assets/<profile>/) from the camera.
 
 Finds the coin with a Hough circle detector, crops a square around it and saves a
-PNG whose alpha channel masks everything outside the coin.
+PNG whose alpha channel masks everything outside the coin. Capturing the reference also
+records where the coin lies (centre + radius) as the profile's matching crop.
 
 Usage:
-    python capture_template.py [--source 0] [--config config.yaml]
+    python capture_template.py [--source 0] [--profile webcam|pi] [--config config.yaml]
     (or: python main.py --capture-template)
 
 Select what you are capturing with 1/2/3 (starts on front):
-    1  front     = the modified coin (x-ray overlay)         -> assets/xray.png
-    2  back      = a normal coin, other side (flip detection) -> assets/back.png
-    3  reference = a normal coin, palm side (match target)    -> assets/reference.png
+    1  front     = the modified coin (x-ray overlay)         -> xray.png
+    2  back      = a normal coin, other side (flip detection) -> back.png
+    3  reference = a normal coin, palm side (match target)    -> reference.png (+ the crop)
 
 Keys:
     1/2/3  select front / back / reference
     Space  save the detected coin to the selected template
     R      select the coin manually (drag a box around it, Enter to confirm)
-    b/B g/G w/W f/F  lower / raise exposure, gain, white balance, focus
-    P      save the camera values to config.yaml
+    camera keys  webcam: b/B g/G w/W f/F = exposure, gain, white balance, focus
+                 pi:     b/B g/G w/W e/E = exposure, gain, red gain, blue gain
+    P      save the camera values to the profile file (config/<profile>.yaml)
     Q/Esc  quit
 """
 
@@ -31,7 +33,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from xray.setup import DEFAULT_CONFIG, load_config, open_camera
+from xray.setup import DEFAULT_CONFIG, PROFILES, load_config, open_camera, save_config_values
 
 WIN = "Capture template"
 SIDE_KEYS = {ord("1"): "front", ord("2"): "back", ord("3"): "reference"}
@@ -106,13 +108,22 @@ def preview_on_checker(bgra: np.ndarray) -> np.ndarray:
     return (bgra[:, :, :3] * a + checker * (1 - a)).astype(np.uint8)
 
 
+def record_crop(cfg: dict, coin: tuple[float, float, float]) -> None:
+    """The reference shows where the tray holds the coin: save it as the matching crop."""
+    x, y, r = (round(float(v), 1) for v in coin)
+    cfg.setdefault("crop", {}).update(x=x, y=y, radius=r)
+    if save_config_values(cfg["profile_path"], "crop", {"x": x, "y": y, "radius": r}):
+        print(f"Saved the matching crop (coin at {x:g}, {y:g}, radius {r:g}) to {cfg['profile_path']}")
+
+
 def run(cfg: dict, source: int, side: str = "front") -> None:
     tcfg = cfg["capture_template"]
     cap, camera = open_camera(source, cfg)
     smoother = CircleSmoother(tcfg)
     cv2.namedWindow(WIN, cv2.WINDOW_NORMAL)
-    print("  1/2/3: front/back/reference   Space: save   R: manual select   "
-          "b/g/w/f (shift = up): camera   P: save camera   Q: quit")
+    cam_keys = " ".join(k.split(" / ")[0] for k, _ in camera.legend())
+    print(f"  1/2/3: front/back/reference   Space: save   R: manual select   "
+          f"{cam_keys} (shift = up): camera   P: save camera   Q: quit")
     print(f"Capturing '{side}' -> {cfg['assets'][side]}")
 
     try:
@@ -133,7 +144,7 @@ def run(cfg: dict, source: int, side: str = "front") -> None:
                 status = f"no coin found  [R] manual  [Q] quit"
             cv2.putText(view, status, (15, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 4, cv2.LINE_AA)
             cv2.putText(view, status, (15, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2, cv2.LINE_AA)
-            cam = f"{camera.status()}  [b g w f] down, shift up  [P] save"
+            cam = f"{camera.status()}  [{cam_keys}] down, shift up  [P] save"
             cv2.putText(view, cam, (15, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 4, cv2.LINE_AA)
             cv2.putText(view, cam, (15, 70), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2, cv2.LINE_AA)
             sides = "  ".join(f"[{chr(k)}] " + (f">{s}<" if s == side else s) for k, s in SIDE_KEYS.items())
@@ -170,8 +181,9 @@ def run(cfg: dict, source: int, side: str = "front") -> None:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             cv2.imwrite(str(out_path), crop)
             print(f"Saved {out_path} ({crop.shape[1]}x{crop.shape[0]})")
-            if side in ("reference", "front", "back"):
-                print("Re-run the alignment: python main.py --align")
+            if side == "reference":
+                record_crop(cfg, coin)
+            print("Re-run the alignment: python main.py --align")
             cv2.imshow(WIN, preview_on_checker(crop))
             cv2.waitKey(1500)
     finally:
@@ -183,8 +195,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Capture a coin template image")
     parser.add_argument("--source", type=int, default=None)
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))
+    parser.add_argument("--profile", choices=PROFILES, default=None)
     args = parser.parse_args()
-    cfg = load_config(args.config)
+    cfg = load_config(args.config, args.profile)
     run(cfg, args.source if args.source is not None else cfg["camera"]["index"])
 
 

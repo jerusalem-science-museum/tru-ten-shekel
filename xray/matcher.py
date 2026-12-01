@@ -1,11 +1,11 @@
 """SIFT matching of a captured frame against the coin templates.
 
-Matching targets:
-  front = assets/reference_aligned.png (a normal coin, palm side, straightened by
+Matching targets (in assets/<profile>/):
+  front = reference_aligned.png (a normal coin, palm side, straightened by
           `python main.py --align`). Falls back to reference.png, then xray.png, if missing.
-  back  = assets/back.png as captured (only used to detect a flipped coin).
+  back  = back.png as captured (only used to detect a flipped coin).
 
-The overlay is assets/xray_aligned.png: xray.png (the modified coin) straightened into
+The overlay is xray_aligned.png: xray.png (the modified coin) straightened into
 the same frame as reference_aligned.png by --align (see align.py). So the reference ->
 frame transform applies to the overlay (and to back_aligned.png, blended over the whole
 coin at overlay.back_weight) as-is.
@@ -13,6 +13,9 @@ coin at overlay.back_weight) as-is.
 All transforms are 2x3 similarity transforms (rotation + uniform scale + translation).
 The coin lies flat under a top-down camera, so this is enough and more robust than a
 full homography.
+
+Only a square around where the coin lies (the profile's `crop`, recorded with the reference
+template) is searched; transforms are returned in full-frame coordinates.
 """
 
 from __future__ import annotations
@@ -55,9 +58,31 @@ class SideScore:
 
 
 @dataclass
+class Features:
+    """SIFT features of the matched region of a frame (the crop, downscaled)."""
+    kp: list
+    des: np.ndarray | None
+    scale: float                             # region pixels -> `image` pixels
+    offset: tuple[int, int]                  # the region's top-left corner in the frame
+    image: np.ndarray                        # the downscaled region the features come from
+
+    def to_frame(self, M: np.ndarray) -> np.ndarray:
+        """2x3 transform into `image` coords -> into full-res frame coords."""
+        out = M / self.scale
+        out[:, 2] += self.offset
+        return out
+
+    def from_frame(self, M: np.ndarray) -> np.ndarray:
+        out = M.copy()
+        out[:, 2] -= self.offset
+        return out * self.scale
+
+
+@dataclass
 class MatchResult:
     side: str | None                          # "front", "back" or None
     scores: dict[str, SideScore] = field(default_factory=dict)
+    crop: tuple[int, int, int, int] | None = None  # the matched region (x0, y0, x1, y1), None = whole frame
 
     @property
     def M(self) -> np.ndarray | None:
@@ -113,6 +138,10 @@ class Matcher:
         self.max_dim = assets["template_max_dim"]
         self.sift = cv2.SIFT_create(nfeatures=self.cfg["sift_features"])
         self.bf = cv2.BFMatcher(cv2.NORM_L2)
+        self.crop_cfg = cfg.get("crop") or {}
+        if self.crop_cfg.get("x") is None or not self.crop_cfg.get("radius"):
+            print(f"[matcher] WARNING: no crop recorded for profile '{cfg.get('profile')}', matching the "
+                  f"whole frame. Capture the reference (key 3 in --capture-template) to record it.")
 
         self.has_reference = Path(assets["reference"]).exists()
         # The straightened reference made by --align, in the same frame as xray_aligned.
@@ -210,6 +239,7 @@ class Matcher:
         kp, des = self.sift.detectAndCompute(gray, mask)
         print(f"[matcher] {name}: {len(kp)} keypoints from {path}")
         return Template(name, img, mask, kp, des)
+
     @property
     def front(self) -> Template:
         return self.templates["front"]
@@ -233,16 +263,36 @@ class Matcher:
         return fm
 
     # --- runtime: frame -> templates ------------------------------------------
-    def match(self, frame: np.ndarray) -> MatchResult:
-        # Downscale for speed; transforms are scaled back to full resolution.
-        s = min(1.0, self.cfg["frame_max_dim"] / max(frame.shape[:2]))
-        small = cv2.resize(frame, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else frame
-        gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-        kp, des = self.sift.detectAndCompute(gray, None)
+    def crop_rect(self, shape: tuple[int, ...]) -> tuple[int, int, int, int] | None:
+        """(x0, y0, x1, y1) of the region matched in a frame of this shape: a square of
+        crop.size coin radii around the coin position recorded with the reference template,
+        clipped to the frame. None = the whole frame."""
+        c = self.crop_cfg
+        if c.get("x") is None or c.get("y") is None or not c.get("radius"):
+            return None
+        half = float(c.get("size") or 3.0) * float(c["radius"]) / 2
+        h, w = shape[:2]
+        x0, y0 = max(0, int(round(c["x"] - half))), max(0, int(round(c["y"] - half)))
+        x1, y1 = min(w, int(round(c["x"] + half))), min(h, int(round(c["y"] + half)))
+        if x1 - x0 < 32 or y1 - y0 < 32:
+            return None
+        return x0, y0, x1, y1
 
-        result = MatchResult(side=None)
+    def detect(self, frame: np.ndarray) -> Features:
+        """SIFT features of the matched region (the crop, else the whole frame), downscaled
+        to matching.frame_max_dim."""
+        rect = self.crop_rect(frame.shape)
+        region = frame if rect is None else frame[rect[1]:rect[3], rect[0]:rect[2]]
+        s = min(1.0, self.cfg["frame_max_dim"] / max(region.shape[:2]))
+        small = cv2.resize(region, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else region
+        kp, des = self.sift.detectAndCompute(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), None)
+        return Features(kp, des, s, (0, 0) if rect is None else (rect[0], rect[1]), small)
+
+    def match(self, frame: np.ndarray) -> MatchResult:
+        f = self.detect(frame)
+        result = MatchResult(side=None, crop=self.crop_rect(frame.shape))
         for name, t in self.templates.items():
-            result.scores[name] = self._score(t, kp, des, s)
+            result.scores[name] = self._score(t, f)
 
         # The back has its own (lower) threshold: it only decides "flip it" vs. "not found",
         # so a false positive there is cheap, and its core-only template has fewer features.
@@ -254,17 +304,17 @@ class Matcher:
             result.side = best
         return result
 
-    def _score(self, t: Template, kp, des, s: float) -> SideScore:
-        fm = self.match_features(t, kp, des, self.cfg["ransac_threshold"])
+    def _score(self, t: Template, f: Features) -> SideScore:
+        fm = self.match_features(t, f.kp, f.des, self.cfg["ransac_threshold"])
         score = SideScore(good_matches=len(fm.good))
         if fm.M is None:
             return score
         # Reject degenerate fits (e.g. RANSAC collapsing scattered matches to a point).
         lo, hi = self.cfg["scale_range"]
-        if not lo <= math.hypot(fm.M[0, 0], fm.M[1, 0]) / s <= hi:
+        if not lo <= math.hypot(fm.M[0, 0], fm.M[1, 0]) / f.scale <= hi:
             return score
-        dst = np.float32([kp[m.trainIdx].pt for m in fm.good])
+        dst = np.float32([f.kp[m.trainIdx].pt for m in fm.good])
         score.inliers = fm.inliers
-        score.M = fm.M / s                      # small-frame coords -> full-res coords
-        score.inlier_pts = dst[fm.inlier_mask] / s
+        score.M = f.to_frame(fm.M)
+        score.inlier_pts = dst[fm.inlier_mask] / f.scale + np.float32(f.offset)
         return score

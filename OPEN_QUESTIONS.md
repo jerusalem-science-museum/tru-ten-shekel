@@ -2,8 +2,9 @@
 
 Decisions deferred past the prototype.
 
-- **Button & microswitch wiring** – how do the capture button and the case-closed microswitch reach the PC? (Arduino over serial, GPIO on a Pi, USB HID keyboard emulator…) Currently stubbed in `xray/hardware.py`.
-- **Lid switch vs. button** – could closing the lid trigger the capture by itself, removing the button?
+- **Button & tray switch wiring** – how do the capture button and the tray-in switch reach the Pi? (GPIO is the obvious choice now that the app runs on the Pi.) Currently stubbed in `xray/hardware.py`, simulated with Space and C.
+- **Tray switch vs. button** – could pushing the tray in trigger the capture by itself, removing the button?
 - **Instruction language** – Hebrew/English/Arabic? `cv2.putText` can't render Hebrew; would need Pillow or pre-rendered images.
 - **Live tracking** – the overlay is computed once per capture. Only revisit if the box design changes.
-- **Capture latency** – SIFT runs on the UI thread (~0.3–1 s freeze on capture). Fine for the prototype; move to a worker thread if it's noticeable.
+- **Capture latency** – SIFT and the x-ray compositing run on the UI thread (~0.3–1 s freeze on the PC; on the Pi 4 not measured yet, the crop keeps SIFT small). Move to a worker thread if it's noticeable.
+- **Pi preview smoothness** – the Pi runs one full-sensor stream (2592x1944, ≤15 fps on the OV5647). If the idle preview stutters, switch to a 1296x972 preview with a full-resolution switch on capture.

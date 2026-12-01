@@ -131,16 +131,54 @@ def corner_label(img: np.ndarray, text: str) -> np.ndarray:
     return out
 
 
+def fit(img: np.ndarray, screen: tuple[int, int] | None) -> np.ndarray:
+    """Scale down (never up) to fit inside screen (w, h), keeping the aspect ratio. So the
+    per-frame drawing works on screen-sized images, not the Pi camera's 5 MP frames."""
+    if not screen:
+        return img
+    s = min(screen[0] / img.shape[1], screen[1] / img.shape[0])
+    if s >= 1:
+        return img
+    return cv2.resize(img, (max(1, round(img.shape[1] * s)), max(1, round(img.shape[0] * s))),
+                      interpolation=cv2.INTER_AREA)
+
+
+def letterbox(img: np.ndarray, screen: tuple[int, int] | None) -> np.ndarray:
+    """Pad with black bars to the screen's aspect ratio (nothing is cropped), centred."""
+    if not screen:
+        return img
+    h, w = img.shape[:2]
+    target_w = max(w, round(h * screen[0] / screen[1]))
+    target_h = max(h, round(w * screen[1] / screen[0]))
+    if (target_w, target_h) == (w, h):
+        return img
+    left, top = (target_w - w) // 2, (target_h - h) // 2
+    return cv2.copyMakeBorder(img, top, target_h - h - top, left, target_w - w - left,
+                              cv2.BORDER_CONSTANT, value=(0, 0, 0))
+
+
+def draw_crop(img: np.ndarray, crop: tuple[int, int, int, int] | None) -> np.ndarray:
+    """Debug: outline the region the matcher searches (the profile's crop), in place."""
+    if crop is not None:
+        x0, y0, x1, y1 = crop
+        thick = max(2, img.shape[0] // 400)
+        cv2.rectangle(img, (x0, y0), (x1 - 1, y1 - 1), (255, 200, 0), thick, cv2.LINE_AA)
+        cv2.putText(img, "crop", (x0 + 8, y0 + 12 * thick), FONT, thick * 0.4, (255, 200, 0), thick, cv2.LINE_AA)
+    return img
+
+
 def debug_view(frame: np.ndarray, result: MatchResult, templates: dict[str, Template]) -> np.ndarray:
-    """Captured frame with each side's detected coin outline, inlier points and scores."""
-    out = frame.copy()
+    """Captured frame with the matched region, each side's detected coin outline, inlier
+    points and scores."""
+    out = draw_crop(frame.copy(), result.crop)
     colors = {"front": (0, 255, 0), "back": (0, 0, 255)}
+    k = max(1.0, out.shape[0] / 1080)  # sizes made for 1080p; larger frames get shrunk for display
 
     for name, score in result.scores.items():
         color = colors.get(name, (255, 255, 0))
         if score.inlier_pts is not None:
             for x, y in score.inlier_pts.astype(int):
-                cv2.circle(out, (int(x), int(y)), 4, color, -1)
+                cv2.circle(out, (int(x), int(y)), round(4 * k), color, -1)
         if score.M is not None:
             t = templates[name]
             h, w = t.image.shape[:2]
@@ -151,7 +189,7 @@ def debug_view(frame: np.ndarray, result: MatchResult, templates: dict[str, Temp
             up = np.float32([[w / 2, h / 2], [w / 2, h / 2 - r]])
             pts = cv2.transform(circle[None].astype(np.float32), score.M)[0].astype(np.int32)
             upt = cv2.transform(up[None], score.M)[0].astype(np.int32)
-            thick = 3 if name == result.side else 1
+            thick = round((3 if name == result.side else 1) * k)
             cv2.polylines(out, [pts], True, color, thick, cv2.LINE_AA)
             cv2.arrowedLine(out, tuple(upt[0]), tuple(upt[1]), color, thick, cv2.LINE_AA, tipLength=0.08)
 
@@ -163,7 +201,7 @@ def debug_view(frame: np.ndarray, result: MatchResult, templates: dict[str, Temp
         lines.append(f"{name}: inliers {s.inliers} / good {s.good_matches} ({ratio:.0%})")
 
     for i, line in enumerate(lines):
-        org = (15, 35 + 32 * i)
-        cv2.putText(out, line, org, FONT, 0.8, (0, 0, 0), 4, cv2.LINE_AA)
-        cv2.putText(out, line, org, FONT, 0.8, (255, 255, 255), 2, cv2.LINE_AA)
+        org = (round(15 * k), round((35 + 32 * i) * k))
+        cv2.putText(out, line, org, FONT, 0.8 * k, (0, 0, 0), round(4 * k), cv2.LINE_AA)
+        cv2.putText(out, line, org, FONT, 0.8 * k, (255, 255, 255), round(2 * k), cv2.LINE_AA)
     return out

@@ -105,17 +105,16 @@ def diagnose_frame(m: Matcher, cfg: dict, path: str, out: Path) -> None:
     print(f"  {res.summary()}")
     cv2.imwrite(str(out / f"{stem}_debug.png"), render.debug_view(frame, res, m.templates))
 
-    s = min(1.0, m.cfg["frame_max_dim"] / max(frame.shape[:2]))
-    small = cv2.resize(frame, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) if s < 1 else frame
-    kp, des = m.sift.detectAndCompute(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), None)
+    print(f"  matched region: {'whole frame' if res.crop is None else 'crop %s' % (res.crop,)}")
+    f = m.detect(frame)  # the same (cropped, downscaled) region the runtime matches
     for name, t in m.templates.items():
-        fm = m.match_features(t, kp, des, m.cfg["ransac_threshold"])
+        fm = m.match_features(t, f.kp, f.des, m.cfg["ransac_threshold"])
         cv2.imwrite(str(out / f"{stem}_matches_{name}.png"),
-                    label(draw_inliers(t, small, kp, fm), f"{name}: {fm.inliers} inliers / {len(fm.good)} good"))
+                    label(draw_inliers(t, f.image, f.kp, fm), f"{name}: {fm.inliers} inliers / {len(fm.good)} good"))
         sc = res.scores[name]
         if sc.M is not None:
             print_breakdown(f"{name}: what happened to each template keypoint:",
-                            breakdown(m, t, kp, des, sc.M * s, m.cfg["ransac_threshold"]))
+                            breakdown(m, t, f.kp, f.des, f.from_frame(sc.M), m.cfg["ransac_threshold"]))
     if res.side == "front" and m.overlay is not None:
         cv2.imwrite(str(out / f"{stem}_xray.png"),
                     render.composite_xray(frame, m, res.M, cfg["tint"]))
