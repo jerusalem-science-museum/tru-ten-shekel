@@ -85,6 +85,21 @@ variants, wear and the hole. It prints the detected rotation per image; if the p
 (green guide lines, ref/xray blend) looks wrong, set that image's angle in
 `xray_alignment.manual_deg` in the profile file and run it again.
 
+## Photo mode (`--photo`)
+
+A debug mode for checking the result without the live view (on the Pi, drawing the 5 MP
+live frames costs as much as the processing). The screen stays still; Space takes one photo,
+matches it and shows **before | after** side by side, zoomed to the matching crop, with the
+match numbers, the match / x-ray times and the camera values at the bottom. No tray needed.
+
+| Key | Action |
+|---|---|
+| Space | Take a photo |
+| Z | Zoom: the matching crop / the whole frame |
+| D | Before: the photo / the debug view (inliers, outline) |
+| S | Save the photo to `debug/`, for `--diagnose` |
+| camera keys, o / O, P, Q | As below (camera changes apply to the next photo) |
+
 ## Keys
 
 | Key | Action |

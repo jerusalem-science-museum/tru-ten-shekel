@@ -131,16 +131,16 @@ def corner_label(img: np.ndarray, text: str) -> np.ndarray:
     return out
 
 
-def fit(img: np.ndarray, screen: tuple[int, int] | None) -> np.ndarray:
-    """Scale down (never up) to fit inside screen (w, h), keeping the aspect ratio. So the
-    per-frame drawing works on screen-sized images, not the Pi camera's 5 MP frames."""
+def fit(img: np.ndarray, screen: tuple[int, int] | None, upscale: bool = False) -> np.ndarray:
+    """Scale down (and up only with upscale) to fit inside screen (w, h), keeping the aspect
+    ratio. So the per-frame drawing works on screen-sized images, not the Pi camera's 5 MP frames."""
     if not screen:
         return img
     s = min(screen[0] / img.shape[1], screen[1] / img.shape[0])
-    if s >= 1:
+    if s == 1 or (s > 1 and not upscale):
         return img
     return cv2.resize(img, (max(1, round(img.shape[1] * s)), max(1, round(img.shape[0] * s))),
-                      interpolation=cv2.INTER_AREA)
+                      interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_LINEAR)
 
 
 def letterbox(img: np.ndarray, screen: tuple[int, int] | None) -> np.ndarray:

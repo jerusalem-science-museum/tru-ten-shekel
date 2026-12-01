@@ -5,6 +5,7 @@ Usage:
     python main.py --capture-template               # capture + crop coin templates (1/2/3 = front/back/reference)
     python main.py --align                          # once: straighten the coin photos by their stripes
     python main.py --diagnose [frame.png ...]       # write matching diagnostics to debug/
+    python main.py --photo                          # debug photo mode: Space = one photo, shown before | after
 
 --profile picks the camera: config/<profile>.yaml over config.yaml, templates in
 assets/<profile>/. Default: pi on a Raspberry Pi, webcam elsewhere.
@@ -212,6 +213,100 @@ def screen_size(win: str) -> tuple[int, int] | None:
     return (w, h) if w > 0 and h > 0 else None
 
 
+def photo_keys(camera) -> str:
+    """--photo key line, shown at the bottom. Keep in sync with run_photo_mode()."""
+    cam = " ".join(k.replace(" ", "") for k, _ in camera.legend())
+    return (f"[Space] photo  [Z] zoom  [D] debug view  [S] save photo  [{cam}] camera  "
+            f"[o/O] back weight  [P] save settings  [Q] quit")
+
+
+def photo_view(cfg: dict, app: App, screen: tuple[int, int], status: list[str], zoom: bool) -> np.ndarray:
+    """before | after, each scaled to half the screen. Before = the photo (or the debug view
+    with D); after = the x-ray, or the message a visitor would get. Zoomed to the matching
+    crop when there is one, else the whole frame."""
+    before = (render.debug_view(app.captured, app.result, app.matcher.templates) if app.debug_view
+              else app.captured.copy())
+    after = app.xray_img if app.result.side == "front" else app.captured
+    crop = app.result.crop
+    if zoom and crop is not None:
+        x0, y0, x1, y1 = crop
+        before, after = before[y0:y1, x0:x1], after[y0:y1, x0:x1]
+    else:
+        render.draw_crop(before, crop)
+    half = (screen[0] // 2, screen[1])
+    before, after = render.fit(before, half, upscale=True), render.fit(after, half, upscale=True)
+    if app.result.side != "front":  # the message a visitor would get (top: the bottom has the status)
+        after = render.text_panel(after, cfg["text"]["flipped" if app.result.side == "back" else "no_match"],
+                                  where="top")
+    out = np.hstack([render.corner_label(before, "before"), render.corner_label(after, "after")])
+    return render.text_panel(out, status, scale=0.6)
+
+
+def run_photo_mode(cfg: dict, app: App, cap, camera, win: str) -> None:
+    """--photo: no live view, so the Pi spends nothing on drawing 5 MP frames. Space grabs one
+    frame, matches it and shows before | after until the next Space. No tray needed."""
+    screen = (1920, 1080)
+    view = None
+    timing = ""
+    zoom = True
+    while True:
+        if cfg["display"]["fullscreen"]:
+            new = screen_size(win) or screen
+            if new != screen:
+                screen, view = new, None
+        if view is None:
+            if app.captured is not None:
+                view = photo_view(cfg, app, screen, [app.result.summary(), timing, photo_keys(camera)], zoom)
+            else:
+                view = render.text_panel(np.zeros((screen[1], screen[0], 3), np.uint8),
+                                         ["Photo mode: press Space to take a photo", photo_keys(camera)],
+                                         scale=0.6)
+            view = render.letterbox(view, screen)
+        cv2.imshow(win, view)
+
+        key = cv2.waitKey(50) & 0xFF
+        if key in (ord("q"), 27):
+            break
+        elif key == ord(" "):
+            # Two reads: the first can be a frame queued before the key press (webcam buffer).
+            frame = None
+            for _ in range(2):
+                ok, f = cap.read()
+                frame = f if ok else frame
+            if frame is None:
+                print("[camera] frame grab failed")
+                continue
+            t0 = time.perf_counter()
+            app.captured = frame.copy()
+            app.result = app.matcher.match(app.captured)
+            t1 = time.perf_counter()
+            app.xray_img = (render.composite_xray(app.captured, app.matcher, app.result.M, cfg["tint"])
+                            if app.result.side == "front" else None)
+            t2 = time.perf_counter()
+            timing = (f"{frame.shape[1]}x{frame.shape[0]}   match {(t1 - t0) * 1000:.0f} ms   "
+                      f"x-ray {(t2 - t1) * 1000:.0f} ms   {camera.status()}")
+            print(f"[photo] {app.result.summary()} | {timing}")
+            view = None
+        elif key == ord("d"):
+            app.debug_view = not app.debug_view
+            view = None
+        elif key == ord("z"):
+            zoom = not zoom
+            view = None
+        elif key == ord("s"):
+            app.save_captured()
+        elif key == ord("p"):
+            camera.save()
+            app.save_back_weight()
+        elif camera.handle_key(key):
+            pass  # applies to the next photo
+        elif key in (ord("o"), ord("O")):
+            app.adjust_back_weight(1 if key == ord("O") else -1)
+            if app.result is not None and app.result.side == "front":
+                app.xray_img = render.composite_xray(app.captured, app.matcher, app.result.M, cfg["tint"])
+            view = None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="X-ray coin exhibit")
     parser.add_argument("--source", type=int, default=None, help="webcam index (default: config)")
@@ -220,6 +315,9 @@ def main() -> None:
     parser.add_argument("--profile", choices=PROFILES, default=None,
                         help="camera profile: config/<profile>.yaml + assets/<profile>/ "
                              f"(default here: {default_profile()})")
+    parser.add_argument("--photo", action="store_true",
+                        help="debug photo mode: no live view; Space takes one photo and shows it "
+                             "next to its x-ray (before | after)")
     parser.add_argument("--capture-template", action="store_true",
                         help="capture and crop coin templates (1/2/3 = front/back/reference) "
                              "instead of running the exhibit")
@@ -247,7 +345,7 @@ def main() -> None:
 
     matcher = Matcher(cfg)
     hw = DummyHardware()
-    app = App(cfg, matcher, hw, debug=args.debug)
+    app = App(cfg, matcher, hw, debug=args.debug or args.photo)
 
     cap, camera = open_camera(index, cfg)
     app.camera = camera
@@ -256,6 +354,14 @@ def main() -> None:
     cv2.namedWindow(win, cv2.WINDOW_NORMAL)
     if cfg["display"]["fullscreen"]:
         cv2.setWindowProperty(win, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+
+    if args.photo:
+        try:
+            run_photo_mode(cfg, app, cap, camera, win)
+        finally:
+            cap.release()
+            cv2.destroyAllWindows()
+        return
 
     last = time.perf_counter()
     frames = 0

@@ -17,6 +17,7 @@ Two camera profiles (`--profile`, default `pi` on a Raspberry Pi, `webcam` elsew
 .venv\Scripts\python main.py --capture-template           # capture + crop templates: 1 front (xray.png), 2 back, 3 reference
 .venv\Scripts\python main.py --align                     # once: straighten the 3 photos -> assets/<profile>/*_aligned.png
 .venv\Scripts\python main.py --diagnose [frame.png]      # matching diagnostics -> debug/
+.venv\Scripts\python main.py --photo                     # debug photo mode: no live view, Space = photo -> before | after
 ```
 
 ## Layout
