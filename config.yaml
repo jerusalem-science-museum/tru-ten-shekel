@@ -108,7 +108,7 @@ tint:
   invert: true                 # invert the whole coin (ring + core + back blend); background untouched
   color_bgr: [255, 220, 120]   # tint colour applied to the grayscale coin
   background_dim: 0.0          # 0..1, darkens everything outside the coin
-  # Like a real radiograph (more metal = brighter): black background (air), an even bright
+  # Like a real radiograph (more metal = brighter): black background (air) with the antenna lines around the coin faint (traces), an even bright
   # coin carrying the relief of both faces (the high-pass of the inverted photo, so lighting
   # and glare drop out), a brighter raised rim, and the electronics as if sealed INSIDE the
   # coin: the surface relief carries on over them, a slightly darker pocket, the components'
@@ -126,6 +126,13 @@ tint:
     components: 2.0            # contrast of the electronics (the drilled photo's fine structure)
     components_sigma_frac: 0.02  # structure smaller than this (fraction of the coin radius) counts as components
     components_inset_frac: 0.03 # components only this far inside the pocket's edge (drops the drilled cut's torn wall)
+    traces:                    # the metal lines around the coin (the tray's printed antenna), faint
+      level: 90                # their brightness (0-255), well under base. 0 = off (pure black around the coin)
+      size: 1.32               # shown in a square this many coin radii to each side (what the antenna covers)
+      line_width_frac: 0.07    # bright structure thinner than this (fraction of the coin radius) is a line
+      smooth_frac: 0.1         # averaged along the lines over this (fraction of the coin radius): less grain
+      min_length_frac: 0.18    # pieces shorter than this (fraction of the coin radius) are dropped: dust
+      floor: 30                # camera contrast below which a line fades out. Lower = more, but noisier
 
 sweep:
   line_color_bgr: [255, 255, 180]

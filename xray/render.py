@@ -5,7 +5,7 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-from .matcher import Matcher, MatchResult, Template
+from .matcher import Matcher, MatchResult, Template, coin_diameter
 
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 
@@ -41,6 +41,7 @@ def composite_xray(frame: np.ndarray, m: Matcher, M: np.ndarray, tint: dict) -> 
     dim = float(tint.get("background_dim", 0.0)) if tint.get("enabled") else 0.0
     if radiograph_on(tint):
         out = np.zeros_like(frame)          # air: black
+        _draw_traces(out, frame, m, M, tint)
     else:
         out = conv(frame)
         if dim:
@@ -57,12 +58,66 @@ def composite_xray(frame: np.ndarray, m: Matcher, M: np.ndarray, tint: dict) -> 
     x1, y1 = min(frame.shape[1], x1), min(frame.shape[0], y1)
     if x1 <= x0 or y1 <= y0:
         return out
-    out[y0:y1, x0:x1] = _composite_box(frame[y0:y1, x0:x1], m, M, (x0, y0), tint, conv, dim)
+    out[y0:y1, x0:x1] = _composite_box(frame[y0:y1, x0:x1], m, M, (x0, y0), tint, conv, dim,
+                                       out[y0:y1, x0:x1])
     return out
 
 
 def radiograph_on(tint: dict) -> bool:
     return bool((tint.get("radiograph") or {}).get("enabled"))
+
+
+def _draw_traces(out: np.ndarray, frame: np.ndarray, m: Matcher, M: np.ndarray, tint: dict) -> None:
+    """The metal lines around the coin (the tray's printed antenna), faint, drawn into `out`:
+    tint.radiograph.traces. Only a square around the coin, which is all the antenna covers."""
+    tc = tint["radiograph"].get("traces") or {}
+    level = float(tc.get("level", 0))
+    if level <= 0 or not tint.get("grayscale", True):
+        return
+    h, w = m.coin.image.shape[:2]
+    A = M.copy()
+    A[:, :2] *= m.coin.warp_scale
+    r = coin_diameter(m.coin.mask) / 2 * float(np.hypot(A[0, 0], A[1, 0]))
+    cx, cy = A @ np.array([w / 2, h / 2, 1.0])
+    half = float(tc.get("size", 1.32)) * r
+    x0, y0 = max(0, int(cx - half)), max(0, int(cy - half))
+    x1, y1 = min(frame.shape[1], int(cx + half)), min(frame.shape[0], int(cy + half))
+    if x1 <= x0 or y1 <= y0:
+        return
+    gray = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+    gray = cv2.GaussianBlur(gray, (0, 0), max(0.004 * r, 0.5))      # sensor noise
+    # Top-hat: bright structure thinner than the kernel, so the plastic and broad glare drop out.
+    k = max(3, int(float(tc.get("line_width_frac", 0.07)) * r)) | 1
+    hat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, np.ones((k, k), np.uint8))
+    yy, xx = np.ogrid[y0:y1, x0:x1]
+    hat = hat.astype(np.float32)
+    hat[(xx - cx) ** 2 + (yy - cy) ** 2 < (1.02 * r) ** 2] = 0      # the coin itself
+    # Average along the lines (vertical beside the coin, horizontal above/below it) so the
+    # metal's texture doesn't show as grain; not at the corners, where they turn.
+    dx, dy = np.abs(xx - cx), np.abs(yy - cy)
+    n = max(1, int(float(tc.get("smooth_frac", 0.1)) * r)) | 1
+    side = np.clip((np.abs(dx - dy) / r - 0.15) / 0.15, 0, 1).astype(np.float32)
+    along = np.where(dx > dy, cv2.blur(hat, (1, n)), cv2.blur(hat, (n, 1)))
+    hat = hat * (1 - side) + along * side
+    # Even out the lighting; the floor keeps bare plastic's noise from being amplified.
+    local = np.sqrt(np.maximum(cv2.blur(hat * hat, (4 * k + 1, 4 * k + 1)), 0))  # rounding can dip below 0
+    lines = hat / np.maximum(1.5 * local, float(tc.get("floor", 30)))
+    lines = level * np.clip((lines - 0.3) / 0.7, 0, 1)              # drop the weak texture
+    # Keep only long pieces that get well away from the coin. Drops dust, hole edges and the
+    # coin's own rim where it peeks out (a core that isn't centred in its ring).
+    pieces = cv2.dilate((lines > 0.03 * level).astype(np.uint8), np.ones((5, 5), np.uint8))  # bridges small breaks
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(pieces)
+    far = np.zeros(count)
+    np.maximum.at(far, labels.ravel(), np.hypot(xx - cx, yy - cy).ravel())
+    keep = (stats[:, 2:4].max(1) > float(tc.get("min_length_frac", 0.18)) * r) & (far > 1.15 * r)
+    keep[0] = False
+    lines *= keep[labels]
+    edge = np.minimum(half - np.abs(xx - cx), half - np.abs(yy - cy))
+    lines *= np.clip(edge / (0.05 * r), 0, 1)                       # no hard square border
+    if tint.get("enabled"):
+        out[y0:y1, x0:x1] = lines[:, :, None] / 255.0 * np.float32(tint["color_bgr"])
+    else:
+        out[y0:y1, x0:x1] = lines[:, :, None]
 
 
 def _radiograph(background, coin_alpha, xray, core_alpha, back, back_alpha, m: Matcher, rc: dict):
@@ -107,8 +162,9 @@ def _radiograph(background, coin_alpha, xray, core_alpha, back, back_alpha, m: M
 
 
 def _composite_box(frame: np.ndarray, m: Matcher, M: np.ndarray, origin: tuple[int, int],
-                   tint: dict, conv, dim: float) -> np.ndarray:
+                   tint: dict, conv, dim: float, behind: np.ndarray) -> np.ndarray:
     """composite_xray inside a box of the frame whose top-left corner is `origin`.
+    `behind` is what a radiograph shows outside the coin (air + traces).
     Grayscale (the default) is computed on one channel: a third of the work."""
     M = M.copy()
     M[:, 2] -= origin
@@ -141,7 +197,9 @@ def _composite_box(frame: np.ndarray, m: Matcher, M: np.ndarray, origin: tuple[i
         if tint.get("enabled"):
             coin = (coin / 255.0)[:, :, None] * np.float32(tint["color_bgr"])[None, None, :]
             coin_alpha = coin_alpha[:, :, None]
-        out = np.clip(coin * coin_alpha, 0, 255).astype(np.uint8)   # background (air) black
+        else:
+            behind = behind[:, :, 0]
+        out = np.clip(coin * coin_alpha + behind * (1.0 - coin_alpha), 0, 255).astype(np.uint8)
         return cv2.cvtColor(out, cv2.COLOR_GRAY2BGR) if out.ndim == 2 else out
 
     # Front layer: real coin (ring) + x-ray core.
