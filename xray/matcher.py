@@ -34,6 +34,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .rim import find_rim
+
 
 @dataclass
 class Template:
@@ -174,6 +176,7 @@ class Matcher:
     def __init__(self, cfg: dict, require_overlay: bool = True):
         self.cfg = cfg["matching"]
         self.full_cfg = cfg
+        self.rim_cfg = (cfg.get("overlay") or {}).get("rim") or {}
         assets = cfg["assets"]
         self.coin_px = float(self.cfg.get("coin_px") or 0)  # 0/null = match at full resolution
         self.sift = cv2.SIFT_create(nfeatures=self.cfg["sift_features"])
@@ -478,6 +481,28 @@ class Matcher:
         """Polar: the front template's core radius in camera pixels (scale 1)."""
         t = self.templates["front"]
         return self.polar.templates["front"].core.r * self._file_to_match["front"] / t.px_scale
+
+    def outline(self, M: np.ndarray, frame: np.ndarray | None = None) -> tuple[float, float, float]:
+        """The coin's outline in the frame (cx, cy, r) for drawing, M = front matching template ->
+        frame. From the template's crop circle and (polar) the core's centre; with a frame, its
+        real edge (overlay.rim) when that is clear."""
+        A = M.copy()
+        A[:, :2] *= self.coin.warp_scale
+        h, w = self.coin.image.shape[:2]
+        r = coin_diameter(self.coin.mask) / 2 * float(np.hypot(A[0, 0], A[1, 0]))
+        cx, cy = A @ np.array([w / 2, h / 2, 1.0])
+        rc = self.rim_cfg
+        if frame is not None and rc.get("enabled"):
+            x, y = cx, cy
+            if self.polar is not None:      # a better start: the core's centre
+                core = self.polar.templates["front"].core
+                s = self._file_to_match["front"]
+                x, y = M @ np.array([core.cx * s, core.cy * s, 1.0])
+            found = find_rim(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), x, y, r, rc)
+            if found is not None:
+                return found
+            print("[rim] no clear coin edge, outline placed by the match")
+        return float(cx), float(cy), r
 
     def match_polar(self, frame: np.ndarray) -> MatchResult:
         """matching.method polar: see xray/polar.py. Same result as SIFT's (M = front matching

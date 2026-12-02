@@ -85,6 +85,17 @@ overlay:
     margin_frac: 0.03      # the mask is widened by this (fraction of the core radius): the torn edge
   core_fallback_frac: 0.71 # used if the core isn't found (and for matching.back_core_only)
   feather_frac: 0.02       # soft edge width, fraction of the coin radius
+  # The outline the x-ray coin is drawn with: the coin's real outer edge, looked for in the photo
+  # around the match (xray/rim.py). Drawing only: matching, the channel and the back stay on
+  # the gold core. Not clear enough = the outline the match gives. Fractions of the coin radius.
+  rim:
+    enabled: true
+    max_shift_frac: 0.03   # how far from the core's centre the outline's centre may be
+    max_radius_frac: 0.03  # how far its radius may be from the reference's
+    edge_width_frac: 0.012 # brightness just inside vs. outside the edge is compared over this
+    min_step: 0.15         # edge there: this much (log ratio) brighter inside than outside
+    min_support: 0.6       # around at least this fraction of the coin
+    grow_frac: 0.004       # widened by this: the score peaks slightly inside the edge
   # The coin's back (back_aligned.png, mirrored as if seen through the coin) is mixed over
   # the WHOLE coin: coin = (1 - w) * (real ring + x-ray core) + w * back. 0/null = no back
   back_weight: 0.4

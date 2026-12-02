@@ -5,7 +5,7 @@ from __future__ import annotations
 import cv2
 import numpy as np
 
-from .matcher import Matcher, MatchResult, Template, coin_diameter
+from .matcher import Matcher, MatchResult, Template
 
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 
@@ -29,37 +29,34 @@ def _gray3(img: np.ndarray) -> np.ndarray:
 def composite_xray(frame: np.ndarray, m: Matcher, M: np.ndarray, tint: dict) -> np.ndarray:
     """The x-ray picture of the coin, M = front matching template -> frame.
 
-    Inside the coin (the reference's coin mask): the real coin from the frame (its ring) with
+    Inside the coin (its outline, Matcher.outline): the real coin from the frame (its ring) with
     the modified coin's core (m.overlay) on top, mixed with the whole mirrored back
     (m.back_overlay) at weight m.back_weight, as if seen through the coin. Then the
     whole coin is inverted / tinted. Outside: the frame (grayscale, dimmed).
 
     Only the coin's bounding box is composited (a 5 MP Pi frame is ~10x the coin's area);
     the rest is just the converted frame."""
+    rim = m.outline(M, frame)               # the coin's real outer edge
     gray = tint.get("grayscale", True)
     conv = _gray3 if gray else (lambda x: x)
     dim = float(tint.get("background_dim", 0.0)) if tint.get("enabled") else 0.0
     if radiograph_on(tint):
         out = np.zeros_like(frame)          # air: black
-        _draw_traces(out, frame, m, M, tint)
+        _draw_traces(out, frame, rim, tint)
     else:
         out = conv(frame)
         if dim:
             out = (out.astype(np.float32) * (1.0 - dim)).astype(np.uint8)
 
     # The coin's bounding box in the frame, with a margin for the soft edge.
-    h0, w0 = m.coin.image.shape[:2]
-    A = M.copy()
-    A[:, :2] *= m.coin.warp_scale
-    corners = cv2.transform(np.float32([[[0, 0], [w0, 0], [0, h0], [w0, h0]]]), A)[0]
-    x0, y0 = np.floor(corners.min(0)).astype(int) - 4
-    x1, y1 = np.ceil(corners.max(0)).astype(int) + 4
+    (x0, y0), (x1, y1) = (np.floor([rim[0] - rim[2], rim[1] - rim[2]]).astype(int) - 4,
+                          np.ceil([rim[0] + rim[2], rim[1] + rim[2]]).astype(int) + 4)
     x0, y0 = max(0, x0), max(0, y0)
     x1, y1 = min(frame.shape[1], x1), min(frame.shape[0], y1)
     if x1 <= x0 or y1 <= y0:
         return out
     out[y0:y1, x0:x1] = _composite_box(frame[y0:y1, x0:x1], m, M, (x0, y0), tint, conv, dim,
-                                       out[y0:y1, x0:x1])
+                                       out[y0:y1, x0:x1], rim)
     return out
 
 
@@ -67,18 +64,14 @@ def radiograph_on(tint: dict) -> bool:
     return bool((tint.get("radiograph") or {}).get("enabled"))
 
 
-def _draw_traces(out: np.ndarray, frame: np.ndarray, m: Matcher, M: np.ndarray, tint: dict) -> None:
+def _draw_traces(out: np.ndarray, frame: np.ndarray, rim: tuple[float, float, float], tint: dict) -> None:
     """The metal lines around the coin (the tray's printed antenna), faint, drawn into `out`:
     tint.radiograph.traces. Only a square around the coin, which is all the antenna covers."""
     tc = tint["radiograph"].get("traces") or {}
     level = float(tc.get("level", 0))
     if level <= 0 or not tint.get("grayscale", True):
         return
-    h, w = m.coin.image.shape[:2]
-    A = M.copy()
-    A[:, :2] *= m.coin.warp_scale
-    r = coin_diameter(m.coin.mask) / 2 * float(np.hypot(A[0, 0], A[1, 0]))
-    cx, cy = A @ np.array([w / 2, h / 2, 1.0])
+    cx, cy, r = rim
     half = float(tc.get("size", 1.32)) * r
     x0, y0 = max(0, int(cx - half)), max(0, int(cy - half))
     x1, y1 = min(frame.shape[1], int(cx + half)), min(frame.shape[0], int(cy + half))
@@ -162,7 +155,8 @@ def _radiograph(background, coin_alpha, xray, core_alpha, back, back_alpha, m: M
 
 
 def _composite_box(frame: np.ndarray, m: Matcher, M: np.ndarray, origin: tuple[int, int],
-                   tint: dict, conv, dim: float, behind: np.ndarray) -> np.ndarray:
+                   tint: dict, conv, dim: float, behind: np.ndarray,
+                   rim: tuple[float, float, float]) -> np.ndarray:
     """composite_xray inside a box of the frame whose top-left corner is `origin`.
     `behind` is what a radiograph shows outside the coin (air + traces).
     Grayscale (the default) is computed on one channel: a third of the work."""
@@ -185,7 +179,12 @@ def _composite_box(frame: np.ndarray, m: Matcher, M: np.ndarray, origin: tuple[i
             return _warp(t, M, (w, h))
 
     background = chan(frame)
-    _, coin_alpha = warp(m.coin)
+    # The coin: a soft-edged disk at its outline.
+    yy, xx = np.ogrid[:h, :w]
+    d = np.hypot(xx - (rim[0] - origin[0]), yy - (rim[1] - origin[1]))
+    coin_alpha = np.clip((rim[2] - d) / 3 + 0.5, 0, 1).astype(np.float32)
+    if not gray:
+        coin_alpha = coin_alpha[:, :, None]
 
     if gray and radiograph_on(tint):
         xray, core_alpha = warp(m.overlay)
