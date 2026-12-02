@@ -17,7 +17,7 @@ import yaml
 
 DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "config.yaml"
 PROFILES = ("webcam", "pi")
-ASSET_KEYS = ("reference", "front", "back", "reference_aligned", "xray_aligned", "back_aligned")
+ASSET_KEYS = ("reference", "front", "back", "reference_aligned", "xray_aligned", "back_aligned", "xray_channel")
 
 
 def default_profile() -> str:

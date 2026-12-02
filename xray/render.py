@@ -39,9 +39,12 @@ def composite_xray(frame: np.ndarray, m: Matcher, M: np.ndarray, tint: dict) -> 
     gray = tint.get("grayscale", True)
     conv = _gray3 if gray else (lambda x: x)
     dim = float(tint.get("background_dim", 0.0)) if tint.get("enabled") else 0.0
-    out = conv(frame)
-    if dim:
-        out = (out.astype(np.float32) * (1.0 - dim)).astype(np.uint8)
+    if radiograph_on(tint):
+        out = np.zeros_like(frame)          # air: black
+    else:
+        out = conv(frame)
+        if dim:
+            out = (out.astype(np.float32) * (1.0 - dim)).astype(np.uint8)
 
     # The coin's bounding box in the frame, with a margin for the soft edge.
     h0, w0 = m.coin.image.shape[:2]
@@ -56,6 +59,51 @@ def composite_xray(frame: np.ndarray, m: Matcher, M: np.ndarray, tint: dict) -> 
         return out
     out[y0:y1, x0:x1] = _composite_box(frame[y0:y1, x0:x1], m, M, (x0, y0), tint, conv, dim)
     return out
+
+
+def radiograph_on(tint: dict) -> bool:
+    return bool((tint.get("radiograph") or {}).get("enabled"))
+
+
+def _radiograph(background, coin_alpha, xray, core_alpha, back, back_alpha, m: Matcher, rc: dict):
+    """The coin as a radiograph (grayscale, float, HxW), see tint.radiograph in config.yaml."""
+    inside = (coin_alpha > 0.5).astype(np.float32)
+    coin_r = max(float(np.sqrt(coin_alpha.sum() / np.pi)), 1.0)
+    # Relief of both faces: the inverted photos mixed (back at back_weight), high-passed.
+    # Where the overlay isn't just the channel (core / whole coin) its photo is part of the front.
+    front = background if m.overlay_is_channel else background * (1.0 - core_alpha) + xray * core_alpha
+    mixed = 255.0 - front
+    if back is not None:
+        a = m.back_weight * back_alpha
+        mixed = mixed * (1.0 - a) + (255.0 - back) * a
+    s = float(rc.get("detail_sigma_frac", 0.04)) * coin_r
+    # blurred inside the coin only, so the black outside doesn't darken its edge
+    low = cv2.GaussianBlur(mixed * inside, (0, 0), s) / np.maximum(cv2.GaussianBlur(inside, (0, 0), s), 1e-3)
+    coin = float(rc.get("base", 175)) + float(rc.get("detail", 1.3)) * (mixed - low)
+    # The raised rim: more metal along the edge.
+    dist = cv2.distanceTransform(inside.astype(np.uint8), cv2.DIST_L2, 5)
+    coin += float(rc.get("rim", 30)) * np.clip(1.0 - dist / (float(rc.get("rim_width_frac", 0.05)) * coin_r), 0, 1)
+    if m.overlay_is_channel and core_alpha.max() > 0:
+        # The electronics sit INSIDE the coin: the surface relief (already in `coin`) carries
+        # on over them, the pocket holding them is a little darker (less metal), and the
+        # components show as their fine structure only: the drilled photo NOT inverted and
+        # high-passed, so shiny metal parts (leads, wire, solder) are bright and the photo's
+        # overall darkness and the torn walls' shading drop out.
+        soft = float(rc.get("pocket_feather_frac", 0.03)) * coin_r
+        pocket = cv2.GaussianBlur(core_alpha, (0, 0), soft) if soft > 0 else core_alpha
+        cs = float(rc.get("components_sigma_frac", 0.02)) * coin_r
+        wsum = np.maximum(cv2.GaussianBlur(core_alpha, (0, 0), cs), 1e-3)
+        local = cv2.GaussianBlur(xray * core_alpha, (0, 0), cs) / wsum
+        # only well inside the pocket: its border is the drilled cut's torn wall, which a
+        # sealed-in part wouldn't have
+        e = float(rc.get("components_inset_frac", 0.03)) * coin_r
+        inner = core_alpha
+        if e > 0:
+            k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * int(e) + 1, 2 * int(e) + 1))
+            inner = cv2.GaussianBlur(cv2.erode(core_alpha, k), (0, 0), e / 2)
+        parts = float(rc.get("components", 2.0)) * (xray - local) * inner
+        coin = coin - float(rc.get("pocket", 60)) * pocket + parts
+    return coin
 
 
 def _composite_box(frame: np.ndarray, m: Matcher, M: np.ndarray, origin: tuple[int, int],
@@ -82,6 +130,19 @@ def _composite_box(frame: np.ndarray, m: Matcher, M: np.ndarray, origin: tuple[i
 
     background = chan(frame)
     _, coin_alpha = warp(m.coin)
+
+    if gray and radiograph_on(tint):
+        xray, core_alpha = warp(m.overlay)
+        back = back_alpha = None
+        if m.back_overlay is not None and m.back_weight:
+            back, back_alpha = warp(m.back_overlay)
+            back = chan(back)
+        coin = _radiograph(background, coin_alpha, chan(xray), core_alpha, back, back_alpha, m, tint["radiograph"])
+        if tint.get("enabled"):
+            coin = (coin / 255.0)[:, :, None] * np.float32(tint["color_bgr"])[None, None, :]
+            coin_alpha = coin_alpha[:, :, None]
+        out = np.clip(coin * coin_alpha, 0, 255).astype(np.uint8)   # background (air) black
+        return cv2.cvtColor(out, cv2.COLOR_GRAY2BGR) if out.ndim == 2 else out
 
     # Front layer: real coin (ring) + x-ray core.
     xray, core_alpha = warp(m.overlay)

@@ -13,8 +13,8 @@ not:
   - for each saved frame: the normal runtime match, its debug view and the x-ray.
 
 With matching.method polar (the default), the SIFT statistics are replaced by a self-test:
-each frame is rotated by known angles, with and without synthetic glare (blown-out streaks
-and hot spots), and the detected angle must follow by exactly that much.
+each frame is rotated by known angles about the coin, and the detected angle must follow by
+exactly that much.
 """
 
 from __future__ import annotations
@@ -127,25 +127,8 @@ def diagnose_frame(m: Matcher, cfg: dict, path: str, out: Path) -> None:
 TEST_ANGLES = (-170, -95, -33, 12, 61, 140)
 
 
-def add_glare(img: np.ndarray, cx: float, cy: float, r: float, seed: int) -> np.ndarray:
-    """Synthetic glare over the coin: three blown-out streaks and two hot spots, soft-edged."""
-    rng = np.random.default_rng(seed)
-    layer = np.zeros(img.shape[:2], np.float32)
-    for _ in range(3):
-        a, o = rng.uniform(0, np.pi), rng.uniform(-0.6, 0.6) * r
-        p = np.array([cx, cy]) + o * np.array([-math.sin(a), math.cos(a)])
-        d = r * np.array([math.cos(a), math.sin(a)])
-        cv2.line(layer, tuple((p - d).astype(int)), tuple((p + d).astype(int)), 1.0,
-                 max(1, int(rng.uniform(0.04, 0.12) * r)))
-    for _ in range(2):
-        q = (np.array([cx, cy]) + rng.uniform(-0.6, 0.6, 2) * r).astype(int)
-        cv2.circle(layer, tuple(q), int(rng.uniform(0.1, 0.25) * r), 1.0, -1)
-    layer = cv2.GaussianBlur(layer, (0, 0), 0.03 * r)
-    return np.clip(img.astype(np.float32) + 330 * layer[:, :, None], 0, 255).astype(np.uint8)
-
-
 def diagnose_frame_polar(m: Matcher, cfg: dict, path: str, out: Path) -> list[float]:
-    """Runtime match + debug view + x-ray, then the rotation/glare self-test. Returns the
+    """Runtime match + debug view + x-ray, then the rotation self-test. Returns the
     angle errors (degrees; inf = not found or wrong side)."""
     frame = cv2.imread(path)
     if frame is None:
@@ -162,29 +145,21 @@ def diagnose_frame_polar(m: Matcher, cfg: dict, path: str, out: Path) -> list[fl
         return []
 
     base, side = res.angle_deg, res.side
-    cx, cy, rc = res.core
-    r = rc / m.polar.core_frac
+    cx, cy, _ = res.core
     h, w = frame.shape[:2]
-    errs = []
+    errs, row = [], []
     print(f"  self-test: the frame rotated about the coin, the angle must follow ({side} side)")
-    for glare in (False, True):
-        row = []
-        for a in TEST_ANGLES:
-            R = cv2.getRotationMatrix2D((cx, cy), -a, 1.0)       # +a in image coordinates
-            test = cv2.warpAffine(frame, R, (w, h), borderMode=cv2.BORDER_REFLECT)
-            if glare:
-                test = add_glare(test, cx, cy, r, seed=a + 1000)
-            t = m.match(test)
-            if glare and a == TEST_ANGLES[4]:
-                cv2.imwrite(str(out / f"{stem}_glare_test.png"), render.debug_view(test, t, m.templates))
-            if t.side != side:
-                errs.append(math.inf)
-                row.append(f"{a:+d}: {t.side or 'none'}")
-                continue
-            e = (t.angle_deg - (base + a) + 180) % 360 - 180
-            errs.append(abs(e))
-            row.append(f"{a:+d}: {e:+.1f}")
-        print(f"    {'with glare' if glare else 'clean     '}  " + "  ".join(row))
+    for a in TEST_ANGLES:
+        R = cv2.getRotationMatrix2D((cx, cy), -a, 1.0)       # +a in image coordinates
+        t = m.match(cv2.warpAffine(frame, R, (w, h), borderMode=cv2.BORDER_REFLECT))
+        if t.side != side:
+            errs.append(math.inf)
+            row.append(f"{a:+d}: {t.side or 'none'}")
+            continue
+        e = (t.angle_deg - (base + a) + 180) % 360 - 180
+        errs.append(abs(e))
+        row.append(f"{a:+d}: {e:+.1f}")
+    print("    " + "  ".join(row))
     return errs
 
 

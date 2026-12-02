@@ -12,6 +12,7 @@ assets:                  # file names inside assets/<profile>/ (each camera has 
   reference_aligned: reference_aligned.png  # the match target
   xray_aligned: xray_aligned.png            # the overlay
   back_aligned: back_aligned.png            # mirrored left-right, as seen through the coin from the front
+  xray_channel: xray_channel.png            # white = the drilled channel in xray_aligned (overlay.core_radius_frac: channel)
   template_max_dim: 800    # --align writes the aligned images (the x-ray overlay) at most this big.
                            # Matching uses its own, smaller size: matching.coin_px
 
@@ -48,7 +49,7 @@ matching:
     detect_scale: 0.5      # the core is looked for at this fraction of the camera resolution
     # Accept a match when its correlation score is at least min_score AND at least
     # min_peak_ratio times the best score at any other rotation (>15 deg away). Measured on
-    # the Pi captures: scores 0.2-0.8 (0.085 under heavy synthetic glare), ratio >= 1.7.
+    # 9 Pi captures: scores 0.088-0.75, ratio >= 1.7.
     min_score: 0.07
     min_peak_ratio: 1.4
     # The gold core must be this much more yellow (Lab b, 0-255) than the silver ring
@@ -62,12 +63,27 @@ xray_alignment:
   stripe_radius: [0.3, 0.68]  # the stripes are looked for between these fractions of the coin radius
                               # (left half). The core only: on the modified coin the ring's stripes
                               # sit a few degrees off the core's, and only the core is overlaid
+  back_stripe_radius: [0.72, 0.95]  # the back is scored in the ring: the palm tree in
+                                    # its core has stronger vertical edges than its few core stripes
   # manual_deg (per-image angle overrides) is in the camera profile.
 
-# Which part of xray_aligned.png is shown. Only the inner core by default: the silver
-# ring's lettering differs between coin variants, so the visitor's real ring stays.
+# Which part of xray_aligned.png is shown. Only the drilled channel by default: the
+# lettering ("NEW SHEKELS" vs "NEW SHEQALIM", ring text) differs between coin variants, so
+# the rest of the visitor's real coin stays.
 overlay:
-  core_radius_frac: 0.69   # core radius / coin radius (measured on reference.png). null = whole coin
+  # channel: only the drilled channel, xray_channel.png (found by --align, see `channel`).
+  # core: the gold core as measured (by colour) on reference_aligned.png: the same circle
+  # matching puts on the visitor's core, so the x-ray runs right up to the ring (--align fits
+  # xray_aligned's core onto it). A number = that fraction of the coin's crop circle (depends
+  # on how tight the crop was). null = whole coin
+  core_radius_frac: channel
+  channel:                 # how --align finds the channel in xray_aligned's gold core
+    detect: true           # false = --align leaves xray_channel.png alone (hand-drawn: white = channel)
+    percentile: 85         # the core's pixels least like the gold (darker or another colour) above this
+                           # percentile are channel candidates. Lower = more (80 starts taking lettering)
+    min_width_frac: 0.08   # thinner than this (fraction of the core radius) is dropped: stripes, lettering
+    margin_frac: 0.03      # the mask is widened by this (fraction of the core radius): the torn edge
+  core_fallback_frac: 0.71 # used if the core isn't found (and for matching.back_core_only)
   feather_frac: 0.02       # soft edge width, fraction of the coin radius
   # The coin's back (back_aligned.png, mirrored as if seen through the coin) is mixed over
   # the WHOLE coin: coin = (1 - w) * (real ring + x-ray core) + w * back. 0/null = no back
@@ -92,6 +108,24 @@ tint:
   invert: true                 # invert the whole coin (ring + core + back blend); background untouched
   color_bgr: [255, 220, 120]   # tint colour applied to the grayscale coin
   background_dim: 0.0          # 0..1, darkens everything outside the coin
+  # Like a real radiograph (more metal = brighter): black background (air), an even bright
+  # coin carrying the relief of both faces (the high-pass of the inverted photo, so lighting
+  # and glare drop out), a brighter raised rim, and the electronics as if sealed INSIDE the
+  # coin: the surface relief carries on over them, a slightly darker pocket, the components'
+  # shapes with shiny metal parts bright. Replaces invert and background_dim; color_bgr still
+  # applies when enabled. Grayscale only. The pocket needs overlay.core_radius_frac: channel.
+  radiograph:
+    enabled: true
+    base: 175                  # coin brightness (0-255): its even metal thickness
+    detail: 1.3                # strength of the surface relief (lettering, stripes) of both faces
+    detail_sigma_frac: 0.04    # relief = detail smaller than this (fraction of the coin radius)
+    rim: 30                    # extra brightness along the raised rim
+    rim_width_frac: 0.05       # rim width, fraction of the coin radius
+    pocket: 60                 # how much darker the pocket holding the electronics is (0 = invisible)
+    pocket_feather_frac: 0.03  # its soft edge, fraction of the coin radius
+    components: 2.0            # contrast of the electronics (the drilled photo's fine structure)
+    components_sigma_frac: 0.02  # structure smaller than this (fraction of the coin radius) counts as components
+    components_inset_frac: 0.03 # components only this far inside the pocket's edge (drops the drilled cut's torn wall)
 
 sweep:
   line_color_bgr: [255, 255, 180]

@@ -284,7 +284,61 @@ class Matcher:
         if img.shape[:2] != self.coin.image.shape[:2]:
             print(f"[matcher] WARNING: overlay size {img.shape[1]}x{img.shape[0]} != reference size. "
                   f"Re-run: python main.py --align")
-        return Template("xray", img, self.core_mask(mask), [], None, warp_scale=self.coin.warp_scale)
+        core = None
+        self.overlay_is_channel = False   # True: the overlay mask is the drilled channel only
+        if self.has_reference and self.aligned:
+            core = self.channel_mask(mask, assets)
+            self.overlay_is_channel = core is not None
+            if core is None:
+                core = self.reference_core_mask(mask)
+        return Template("xray", img, core if core is not None else self.core_mask(mask),
+                        [], None, warp_scale=self.coin.warp_scale)
+
+    def channel_mask(self, coin_mask: np.ndarray, assets: dict) -> np.ndarray | None:
+        """The overlay mask with overlay.core_radius_frac: channel: xray_channel.png (the
+        drilled channel, found by --align or drawn by hand), soft-edged. None = not set to
+        `channel`, or the file is missing (then the gold core is used)."""
+        ocfg = self.full_cfg.get("overlay", {})
+        if ocfg.get("core_radius_frac") != "channel":
+            return None
+        path = assets["xray_channel"]
+        if not Path(path).exists():   # e.g. the webcam: no gold core by colour, so --align made none
+            print(f"[matcher] WARNING: {path} missing, overlaying the whole gold core. Run: python main.py --align")
+            return None
+        ch = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+        if ch.shape != coin_mask.shape:
+            ch = cv2.resize(ch, (coin_mask.shape[1], coin_mask.shape[0]), interpolation=cv2.INTER_LINEAR)
+        coin_r = math.sqrt(np.count_nonzero(coin_mask > 127) / math.pi)
+        feather = max(float(ocfg.get("feather_frac", 0.0)), 1e-6) * coin_r
+        ch = cv2.GaussianBlur(ch, (0, 0), feather / 2)
+        print(f"[matcher] overlay: the drilled channel ({Path(path).name}, "
+              f"{np.count_nonzero(ch > 127) / max(np.count_nonzero(coin_mask > 127), 1):.0%} of the coin)")
+        return np.minimum(coin_mask, ch)
+
+    def reference_core_mask(self, coin_mask: np.ndarray) -> np.ndarray | None:
+        """The overlay mask with overlay.core_radius_frac: core: the gold core measured
+        on reference_aligned.png (by colour, as the polar matcher does), soft-edged. This is
+        exactly the circle that matching puts on the visitor's core, and --align fits
+        xray_aligned's core onto it, so the drilled channel runs right up to the ring.
+        None = not set to `core`, or the core wasn't found (then core_mask is used)."""
+        ocfg = self.full_cfg.get("overlay", {})
+        if ocfg.get("core_radius_frac") not in ("core", "channel"):   # channel: its fallback
+            return None
+        from .align import gold_core
+        clip = self.cfg.get("polar", {}).get("clip_level", 245)
+        core = gold_core(self.coin.image, self.coin.mask, clip)
+        if core is None:
+            print("[matcher] WARNING: gold core not found on reference_aligned.png, overlay cut at "
+                  f"overlay.core_fallback_frac {ocfg.get('core_fallback_frac')}")
+            return None
+        coin_r = math.sqrt(np.count_nonzero(self.coin.mask > 127) / math.pi)
+        feather = max(float(ocfg.get("feather_frac", 0.0)), 1e-6) * coin_r
+        yy, xx = np.mgrid[:coin_mask.shape[0], :coin_mask.shape[1]]
+        r = np.hypot(xx - core.cx, yy - core.cy)
+        alpha = np.clip((core.r - r) / feather + 0.5, 0, 1)      # half-transparent on the core's edge
+        print(f"[matcher] overlay: the reference's gold core, r={core.r:.1f} px "
+              f"({core.r / coin_r:.3f} of the coin radius)")
+        return np.minimum(coin_mask, (alpha * 255).astype(np.uint8))
 
     def core_mask(self, coin_mask: np.ndarray) -> np.ndarray:
         """Restrict the overlay to the inner core, so the real coin's silver ring (whose
@@ -292,6 +346,8 @@ class Matcher:
         the coin mask's centre, `overlay.core_radius_frac` of the coin radius."""
         ocfg = self.full_cfg.get("overlay", {})
         frac = ocfg.get("core_radius_frac")
+        if frac in ("core", "channel"):
+            frac = ocfg.get("core_fallback_frac", 0.71)
         if not frac:
             return coin_mask                                     # null/0 = whole coin
         ys, xs = np.nonzero(coin_mask)
