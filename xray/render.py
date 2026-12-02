@@ -217,7 +217,7 @@ def draw_crop(img: np.ndarray, crop: tuple[int, int, int, int] | None) -> np.nda
 
 def debug_view(frame: np.ndarray, result: MatchResult, templates: dict[str, Template]) -> np.ndarray:
     """Captured frame with the matched region, each side's detected coin outline, inlier
-    points and scores."""
+    points (SIFT) or the gold core (polar), and scores."""
     out = draw_crop(frame.copy(), result.crop)
     colors = {"front": (0, 255, 0), "back": (0, 0, 255)}
     k = max(1.0, out.shape[0] / 1080)  # sizes made for 1080p; larger frames get shrunk for display
@@ -243,13 +243,23 @@ def debug_view(frame: np.ndarray, result: MatchResult, templates: dict[str, Temp
             cv2.polylines(out, [pts], True, color, thick, cv2.LINE_AA)
             cv2.arrowedLine(out, tuple(upt[0]), tuple(upt[1]), color, thick, cv2.LINE_AA, tipLength=0.08)
 
+    if result.core is not None:  # polar: the gold core it found
+        cx, cy, r = result.core
+        cv2.circle(out, (round(cx), round(cy)), round(r), (0, 200, 255), round(2 * k), cv2.LINE_AA)
+
     lines = [f"DEBUG  side: {result.side}"]
+    if result.note:
+        lines.append(result.note)
     if result.side:
         lines.append(f"angle: {result.angle_deg:.1f} deg   scale: {result.scale:.3f}")
     for name, s in result.scores.items():
-        ratio = s.inliers / s.good_matches if s.good_matches else 0
-        lines.append(f"{name}: skipped (front matched)" if s.skipped else
-                     f"{name}: inliers {s.inliers} / good {s.good_matches} ({ratio:.0%})")
+        if s.skipped:
+            lines.append(f"{name}: skipped (front matched)")
+        elif s.score is not None:
+            lines.append(f"{name}: score {s.score:.3f}  next angle {s.second:.3f}")
+        else:
+            ratio = s.inliers / s.good_matches if s.good_matches else 0
+            lines.append(f"{name}: inliers {s.inliers} / good {s.good_matches} ({ratio:.0%})")
 
     for i, line in enumerate(lines):
         org = (round(15 * k), round((35 + 32 * i) * k))

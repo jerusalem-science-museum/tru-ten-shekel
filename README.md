@@ -1,8 +1,9 @@
 # X-Ray 10 NIS coin – prototype
 
 A visitor places a 10 NIS coin palm-side up in the tray, slides the tray into the scanner and
-presses the button. The camera captures a photo, finds the coin's position/rotation with SIFT, and a
-scanline sweep reveals the "inside" of the coin (a photo of our modified coin) aligned to it.
+presses the button. The camera captures a photo, finds the coin's position/rotation (see
+[Matching](#matching)), and a scanline sweep reveals the "inside" of the coin (a photo of our
+modified coin) aligned to it.
 
 [![Example run](docs/example.gif)]
 ## Camera profiles
@@ -140,12 +141,27 @@ frame time). Capture the templates with the same values.
 The picture is scaled to fit the fullscreen window and letterboxed (black bars, never
 cropped): the Pi camera's frame is 4:3.
 
+## Matching
+
+`matching.method` picks how the coin is found:
+
+- **`polar`** (the Pi): the gold core is found by colour (yellow in Lab), which glare barely
+  changes, giving the position and size. The rotation comes from comparing the directions of
+  the edges inside the core (the stripes, the "10") with the reference at every angle at once,
+  after unwrapping both to polar coordinates. Works on every coin variant ("NEW SHEKELS",
+  "NEW SHEQALIM"...) and with glare. See `xray/polar.py`; settings in `matching.polar`.
+- **`sift`** (the webcam rig): SIFT keypoints + RANSAC. Only reliable on the reference's own
+  coin variant under even lighting. The webcam's warm white balance makes the silver ring
+  yellow too, so `polar` can't find its core there.
+
 ## Tuning
 
 Shared settings are in `config.yaml` (timings, texts, grayscale x-ray and tint, tint off by default);
 camera-dependent ones in the profile file (matching thresholds, `scale_range`, crop). Run with `--debug`,
-capture, press `D`, and check the inlier counts / angle / scale and the `[match] ... ms` time
-in the console. Speed: `matching.coin_px` (the coin's size in pixels during matching; work grows
+capture, press `D`, and check the scores (polar) or inlier counts (SIFT), the angle / scale and the
+`[match] ... ms` time in the console. Polar accepts a match when its score is at least
+`matching.polar.min_score` and clearly beats every other rotation (`min_peak_ratio`); its debug
+view outlines the gold core it found. SIFT speed: `matching.coin_px` (the coin's size in pixels during matching; work grows
 with its square) and `matching.sift_features`. The x-ray itself always uses the full-size images. Once the rig is fixed, tighten `matching.scale_range` around the observed scale.
 
 ## Diagnosing matching
@@ -155,7 +171,11 @@ python main.py --diagnose                            # template keypoint statist
 python main.py --diagnose debug/capture_XXXX.png     # also a frame saved with S
 ```
 
-Prints keypoint counts and inliers (outer ring vs core), and classifies every template
+With `polar`: for each frame, the match, its debug view and x-ray, and a self-test: the frame
+is rotated by six known angles, with and without synthetic glare, and the detected angle must
+follow (errors printed per angle; the Pi captures stay within 2.5 deg).
+
+With `sift`: prints keypoint counts and inliers (outer ring vs core), and classifies every template
 keypoint as *inlier*, *ambiguous* (the right spot was a candidate but the ratio test dropped
 it because another spot looked the same, e.g. the stripes) or *wrong*. Writes match
 visualisations to `debug/`.

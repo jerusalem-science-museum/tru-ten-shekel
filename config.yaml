@@ -27,13 +27,33 @@ capture_template:          # used by capture_template.py / main.py --capture-tem
   margin: 0.02             # extra crop around the detected rim
 
 matching:
-  coin_px: 450             # templates and the matched region (crop) are shrunk so the coin is about
+  # polar: the gold core by colour + a polar edge-direction correlation for the rotation
+  #        (xray/polar.py). Works on every coin variant and tolerates glare.
+  # sift:  SIFT keypoints + RANSAC. Only reliable on the reference's own coin variant, under
+  #        even lighting. The settings below up to `polar` are SIFT's.
+  method: polar
+  coin_px: 450            # templates and the matched region (crop) are shrunk so the coin is about
                            # this many pixels across for SIFT: the main speed knob (work grows with
                            # its square). The webcam matched well at ~480. null = full resolution
   sift_features: 2000      # at most this many features per template / photo (the strongest). 0 = unlimited
   ratio_test: 0.8          # Lowe's ratio test
   ransac_threshold: 5.0    # pixels (in downscaled frame)
   # min_inliers, min_inliers_back and scale_range are in the camera profile.
+  polar:
+    band: [0.12, 0.66]     # radius band compared, fractions of the coin radius: the core (stripes,
+                           # the "10"). The ring's lettering differs between coin variants
+    radius_px: 200         # the coin is compared at this radius (speed vs. detail)
+    angle_bins: 1440       # rotation resolution: 360 / bins degrees (refined between bins)
+    clip_level: 245        # a pixel with any channel this bright is glare: ignored
+    detect_scale: 0.5      # the core is looked for at this fraction of the camera resolution
+    # Accept a match when its correlation score is at least min_score AND at least
+    # min_peak_ratio times the best score at any other rotation (>15 deg away). Measured on
+    # the Pi captures: scores 0.2-0.8 (0.085 under heavy synthetic glare), ratio >= 1.7.
+    min_score: 0.07
+    min_peak_ratio: 1.4
+    # The gold core must be this much more yellow (Lab b, 0-255) than the silver ring
+    # around it, else it isn't a coin (an empty tray). Measured on the Pi: about 30.
+    min_core_contrast: 10
 
 # How `python main.py --align` straightens the three photos (run once, after capturing
 # any of them): each is rotated so the stripes on the left of the core are vertical.

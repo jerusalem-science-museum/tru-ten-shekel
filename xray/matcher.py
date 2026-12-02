@@ -1,4 +1,11 @@
-"""SIFT matching of a captured frame against the coin templates.
+"""Matching a captured frame against the coin templates: finds the coin's position,
+rotation and scale, and whether it lies front or back up.
+
+Two methods (`matching.method`):
+  polar  the gold core by colour + a polar edge-direction correlation for the rotation
+         (xray/polar.py). Works on every coin variant and tolerates glare. The default.
+  sift   SIFT + FLANN + RANSAC (below). Only reliable on the reference's own coin variant
+         under even lighting.
 
 Matching targets (in assets/<profile>/):
   front = reference_aligned.png (a normal coin, palm side, straightened by
@@ -65,6 +72,15 @@ class SideScore:
     inlier_pts: np.ndarray | None = None     # Nx2, full-res frame coords
     scale: float | None = None               # coin size vs. the template as captured (1 = same)
     skipped: bool = False                    # not tried (the back, once the front matched)
+    score: float | None = None               # polar: normalised correlation at the best rotation
+    second: float | None = None              # polar: the runner-up rotation's score
+
+    def describe(self) -> str:
+        if self.skipped:
+            return "skipped"
+        if self.score is not None:
+            return f"score {self.score:.3f} (next angle {self.second:.3f})"
+        return f"{self.inliers} inliers / {self.good_matches} good"
 
 
 @dataclass
@@ -93,6 +109,8 @@ class MatchResult:
     side: str | None                          # "front", "back" or None
     scores: dict[str, SideScore] = field(default_factory=dict)
     crop: tuple[int, int, int, int] | None = None  # the matched region (x0, y0, x1, y1), None = whole frame
+    core: tuple[float, float, float] | None = None  # polar: the gold core found (x, y, r), full-frame px
+    note: str = ""                                 # why nothing matched, when known
 
     @property
     def M(self) -> np.ndarray | None:
@@ -109,9 +127,8 @@ class MatchResult:
         return self.scores[self.side].scale if self.side else None
 
     def summary(self) -> str:
-        parts = [f"{n}: skipped" if s.skipped else f"{n}: {s.inliers} inliers / {s.good_matches} good"
-                 for n, s in self.scores.items()]
-        head = f"side={self.side}"
+        parts = [f"{n}: {s.describe()}" for n, s in self.scores.items()]
+        head = f"side={self.side}" + (f" ({self.note})" if self.note else "")
         if self.side:
             head += f" angle={self.angle_deg:.1f}deg scale={self.scale:.3f}"
         return head + " | " + ", ".join(parts)
@@ -210,6 +227,19 @@ class Matcher:
         # Mirrored back, blended over the whole coin at this weight. 0/null = off.
         self.back_weight = float(cfg.get("overlay", {}).get("back_weight") or 0.0)
         self.back_overlay = self._load_back_overlay(assets, require_overlay)
+
+        self.method = self.cfg.get("method", "sift")
+        if self.method not in ("polar", "sift"):
+            raise SystemExit(f"matching.method must be polar or sift, not {self.method!r}")
+        self.polar = None
+        if self.method == "polar":
+            from .polar import PolarMatcher
+            back_img, back_mask = load_image(assets["back"])
+            # polar works on the templates at file size; this maps file px -> matching template px
+            self._file_to_match = {"front": self.coin.warp_scale,
+                                   "back": self.templates["back"].image.shape[1] / back_img.shape[1]}
+            self.polar = PolarMatcher(self.cfg["polar"], {"front": (self.coin.image, self.coin.mask),
+                                                         "back": (back_img, back_mask)})
 
     def _load_back_overlay(self, assets: dict, required: bool) -> Template | None:
         """back_aligned.png (made by --align, mirrored, same frame as the overlay), or
@@ -368,6 +398,8 @@ class Matcher:
         return Features(kp, des, s, (0, 0) if rect is None else (rect[0], rect[1]), small)
 
     def match(self, frame: np.ndarray) -> MatchResult:
+        if self.polar is not None:
+            return self.match_polar(frame)
         f = self.detect(frame)
         result = MatchResult(side=None, crop=self.crop_rect(frame.shape))
         result.scores["front"] = self._score(self.front, f)
@@ -383,6 +415,49 @@ class Matcher:
         if best == "back":
             need = self.cfg.get("min_inliers_back") or need
         if result.scores[best].inliers >= need:
+            result.side = best
+        return result
+
+    def expected_core_radius(self) -> float:
+        """Polar: the front template's core radius in camera pixels (scale 1)."""
+        t = self.templates["front"]
+        return self.polar.templates["front"].core.r * self._file_to_match["front"] / t.px_scale
+
+    def match_polar(self, frame: np.ndarray) -> MatchResult:
+        """matching.method polar: see xray/polar.py. Same result as SIFT's (M = front matching
+        template -> frame), with correlation scores instead of inlier counts."""
+        pcfg = self.cfg["polar"]
+        rect = self.crop_rect(frame.shape)
+        region = frame if rect is None else frame[rect[1]:rect[3], rect[0]:rect[2]]
+        off = np.float64([0, 0] if rect is None else rect[:2])
+        result = MatchResult(side=None, crop=rect)
+        lo, hi = self.cfg["scale_range"]
+        r0 = self.expected_core_radius()
+        core = self.polar.find(region, (lo * r0, hi * r0))
+        if core is None:
+            result.note = (f"no gold core of radius {lo * r0:.0f}..{hi * r0:.0f} px found "
+                           f"(matching.scale_range)")
+            return result
+        result.core = (core.cx + off[0], core.cy + off[1], core.r)
+        if core.contrast < pcfg["min_core_contrast"]:
+            result.note = (f"core not yellow enough vs. its ring: {core.contrast:.0f} < "
+                           f"matching.polar.min_core_contrast {pcfg['min_core_contrast']}")
+            return result
+        for name, side in self.polar.match(region, core).items():
+            M = side.M.copy()
+            M[:, :2] /= self._file_to_match[name]
+            M[:, 2] += off
+            result.scores[name] = SideScore(M=M, score=side.peak.score, second=side.peak.second,
+                                            scale=math.hypot(M[0, 0], M[1, 0]) * self.templates[name].px_scale)
+        best = max(result.scores, key=lambda n: result.scores[n].score)
+        s = result.scores[best]
+        ratio = s.score / max(s.second, 1e-9)
+        if s.score < pcfg["min_score"]:
+            result.note = f"best score {s.score:.3f} < matching.polar.min_score {pcfg['min_score']}"
+        elif ratio < pcfg["min_peak_ratio"]:
+            result.note = (f"no clear rotation: best/next angle {ratio:.2f} < "
+                           f"matching.polar.min_peak_ratio {pcfg['min_peak_ratio']}")
+        else:
             result.side = best
         return result
 

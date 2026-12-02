@@ -22,6 +22,9 @@ camera:
     focus: 5
 
 matching:
+  # SIFT on this rig: the polar method found the gold core on only 5 of its 9 saved frames
+  # (warm white balance + many blown-out glints). The Pi profile uses polar (config.yaml).
+  method: sift
   min_inliers: 12          # below this the side is considered "not found"
   # Back side (flipped coin): only decides "flip it" vs. "couldn't see the coin", so it can
   # be lower. Tune on the rig with --diagnose on a back-up capture. null = min_inliers.

@@ -11,6 +11,10 @@ not:
       wrong      the correct point wasn't among the 2 best candidates (the spot looks
                  different: another coin variant, wear, the hole, lighting/reflections)
   - for each saved frame: the normal runtime match, its debug view and the x-ray.
+
+With matching.method polar (the default), the SIFT statistics are replaced by a self-test:
+each frame is rotated by known angles, with and without synthetic glare (blown-out streaks
+and hot spots), and the detected angle must follow by exactly that much.
 """
 
 from __future__ import annotations
@@ -120,10 +124,84 @@ def diagnose_frame(m: Matcher, cfg: dict, path: str, out: Path) -> None:
                     render.composite_xray(frame, m, res.M, cfg["tint"]))
 
 
+TEST_ANGLES = (-170, -95, -33, 12, 61, 140)
+
+
+def add_glare(img: np.ndarray, cx: float, cy: float, r: float, seed: int) -> np.ndarray:
+    """Synthetic glare over the coin: three blown-out streaks and two hot spots, soft-edged."""
+    rng = np.random.default_rng(seed)
+    layer = np.zeros(img.shape[:2], np.float32)
+    for _ in range(3):
+        a, o = rng.uniform(0, np.pi), rng.uniform(-0.6, 0.6) * r
+        p = np.array([cx, cy]) + o * np.array([-math.sin(a), math.cos(a)])
+        d = r * np.array([math.cos(a), math.sin(a)])
+        cv2.line(layer, tuple((p - d).astype(int)), tuple((p + d).astype(int)), 1.0,
+                 max(1, int(rng.uniform(0.04, 0.12) * r)))
+    for _ in range(2):
+        q = (np.array([cx, cy]) + rng.uniform(-0.6, 0.6, 2) * r).astype(int)
+        cv2.circle(layer, tuple(q), int(rng.uniform(0.1, 0.25) * r), 1.0, -1)
+    layer = cv2.GaussianBlur(layer, (0, 0), 0.03 * r)
+    return np.clip(img.astype(np.float32) + 330 * layer[:, :, None], 0, 255).astype(np.uint8)
+
+
+def diagnose_frame_polar(m: Matcher, cfg: dict, path: str, out: Path) -> list[float]:
+    """Runtime match + debug view + x-ray, then the rotation/glare self-test. Returns the
+    angle errors (degrees; inf = not found or wrong side)."""
+    frame = cv2.imread(path)
+    if frame is None:
+        print(f"\nCould not read {path}")
+        return []
+    stem = Path(path).stem
+    print(f"\n== Frame {path} ==")
+    res = m.match(frame)
+    print(f"  {res.summary()}")
+    cv2.imwrite(str(out / f"{stem}_debug.png"), render.debug_view(frame, res, m.templates))
+    if res.side == "front" and m.overlay is not None:
+        cv2.imwrite(str(out / f"{stem}_xray.png"), render.composite_xray(frame, m, res.M, cfg["tint"]))
+    if res.side is None or res.core is None:
+        return []
+
+    base, side = res.angle_deg, res.side
+    cx, cy, rc = res.core
+    r = rc / m.polar.core_frac
+    h, w = frame.shape[:2]
+    errs = []
+    print(f"  self-test: the frame rotated about the coin, the angle must follow ({side} side)")
+    for glare in (False, True):
+        row = []
+        for a in TEST_ANGLES:
+            R = cv2.getRotationMatrix2D((cx, cy), -a, 1.0)       # +a in image coordinates
+            test = cv2.warpAffine(frame, R, (w, h), borderMode=cv2.BORDER_REFLECT)
+            if glare:
+                test = add_glare(test, cx, cy, r, seed=a + 1000)
+            t = m.match(test)
+            if glare and a == TEST_ANGLES[4]:
+                cv2.imwrite(str(out / f"{stem}_glare_test.png"), render.debug_view(test, t, m.templates))
+            if t.side != side:
+                errs.append(math.inf)
+                row.append(f"{a:+d}: {t.side or 'none'}")
+                continue
+            e = (t.angle_deg - (base + a) + 180) % 360 - 180
+            errs.append(abs(e))
+            row.append(f"{a:+d}: {e:+.1f}")
+        print(f"    {'with glare' if glare else 'clean     '}  " + "  ".join(row))
+    return errs
+
+
 def run(cfg: dict, frames: list[str]) -> None:
     out = Path(cfg["debug_dir"])
     out.mkdir(parents=True, exist_ok=True)
     m = Matcher(cfg, require_overlay=False)
+    if m.method == "polar":
+        errs = []
+        for f in frames:
+            errs += diagnose_frame_polar(m, cfg, f, out)
+        if errs:
+            e = np.array(errs)
+            print(f"\nSelf-test: {len(e)} rotated frames, worst error {e.max():.1f} deg, "
+                  f"{int((e > 2).sum())} over 2 deg or not found")
+        print(f"\nImages written to {out.resolve()}  (matching.method: sift for the SIFT statistics)")
+        return
     diagnose_templates(m)
     for f in frames:
         diagnose_frame(m, cfg, f, out)
