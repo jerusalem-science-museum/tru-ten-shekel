@@ -1,0 +1,6 @@
+- add microswitch for tray enetered - code already contains placeholder for "tray entered", just use that to activate scan.
+- in cad - need to block tray from exiting completelty from the chassey
+- need a flicker for opening the tray after X seconds from the scan (like in a cash register). springy spring.
+- finalize cad model to look more profesh - talk to eyal.
+- leds need to be inserted as well - best if they're diffused so there isn't glare on the coin (maybe add a frost layer or something) - cad + some code for lighting the tray + hw of the leds.
+i love you
